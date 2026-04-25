@@ -36,6 +36,7 @@ export enum SourceType {
     SALESFORCE = 'salesforce',
     SNOWFLAKE = 'snowflake',
     ZENDESK = 'zendesk',
+    TELEGRAM = 'telegram',
 }
 
 export enum AccessMode {
@@ -64,6 +65,7 @@ export enum ServiceProvider {
     SALESFORCE = 'salesforce',
     SNOWFLAKE = 'snowflake',
     ZENDESK = 'zendesk',
+    TELEGRAM = 'telegram',
 }
 
 export enum AuthType {
@@ -250,6 +252,7 @@ export const DEFAULT_SYNC_INTERVAL_SECONDS: Record<SourceType, number> = {
     [SourceType.SALESFORCE]: 3600,
     [SourceType.SNOWFLAKE]: 21600,
     [SourceType.ZENDESK]: 1800,
+    [SourceType.TELEGRAM]: 1800,
 }
 
 export const EMAIL_PROVIDER_TYPES = ['acs', 'resend', 'smtp'] as const
