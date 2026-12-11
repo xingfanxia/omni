@@ -1,6 +1,6 @@
 # Omni Ops Runbook (cl-onyx production)
 
-_Last verified: 2026-12-11 (rebase onto upstream v0.1.31, all custom images and the checkout `50935fd4`)._
+_Last verified: 2026-12-11 (rebase onto upstream v0.1.31, custom images and the checkout `50935fd4`; the Google connector `0979ae2c`)._
 
 ## Layout
 
@@ -12,6 +12,17 @@ _Last verified: 2026-12-11 (rebase onto upstream v0.1.31, all custom images and 
   rollback (`~/omni/rollback-20261212.sh`), as do the older
   `16cb24c4`/`0db16eb7`/`9b9bc74a` images (`origin/rebase/upstream-20260908`).
   Each rebase gets a new branch; never force-push the deployed one.
+- Exception since 2026-12-11 19:26Z: the Google connector runs
+  `:0979ae2c` from `origin/feat/drive-owner-metadata` (one commit on
+  `1ee73678`; carry it into the next rebase). Drive documents carry
+  `metadata.extra.google_drive.owners` (Drive owners' emails, empty in shared
+  drives) and `.domain_shared`. Only that container was recreated
+  (`~/omni/deploy-drive-owners.sh final`; `rollback` re-pins `:50935fd4`); the
+  checkout stays at `50935fd4`. Existing documents get the keys only when
+  re-emitted: a full sync of the Drive source with `GOOGLE_MAX_AGE_DAYS`
+  lowered for that one run (`deploy-drive-owners.sh window`, then `final`)
+  limits the re-emit to recently modified files. Every re-emitted document is
+  re-embedded today, so a plain full sync re-embeds the whole source.
 - Compose: run from `~/omni/repo/docker/` with `--env-file ../.env` (root `.env` is untracked; holds secrets + `OMNI_VERSION` + `ENABLED_CONNECTORS` profiles)
 - `docker/docker-compose.override.yml` (untracked) pins locally-built custom images.
   The root `.env`, override, and their backups are runtime state and stay
