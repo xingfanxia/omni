@@ -1,16 +1,17 @@
 # Omni Ops Runbook (cl-onyx production)
 
-_Last verified: 2026-11-07 (rebase onto upstream v0.1.28, all custom images `ba8c3daf`)._
+_Last verified: 2026-12-11 (rebase onto upstream v0.1.31, all custom images and the checkout `50935fd4`)._
 
 ## Layout
 
-- Checkout: `~/omni/repo`. Since 2026-11-07 production runs branch
-  `origin/rebase/upstream-20261108` (fork patches rebased onto upstream
-  v0.1.28): every custom image is `:ba8c3daf` and the checkout is detached at
-  `44fd9e83` (same code plus a verifier fix). The previous release,
-  `16cb24c4`/`0db16eb7`/`9b9bc74a`, stays on `origin/rebase/upstream-20260908`
-  with its images still present for rollback. Each rebase gets a new branch;
-  never force-push the deployed one.
+- Checkout: `~/omni/repo`. Since 2026-12-11 production runs branch
+  `origin/rebase/upstream-20261212` (fork patches rebased onto upstream
+  v0.1.31, `ab290288`): every custom image is `:50935fd4` and the checkout is
+  detached at `50935fd4`. The previous release, images `:ba8c3daf` from
+  `44fd9e83` on `origin/rebase/upstream-20261108` (v0.1.28), stays for
+  rollback (`~/omni/rollback-20261212.sh`), as do the older
+  `16cb24c4`/`0db16eb7`/`9b9bc74a` images (`origin/rebase/upstream-20260908`).
+  Each rebase gets a new branch; never force-push the deployed one.
 - Compose: run from `~/omni/repo/docker/` with `--env-file ../.env` (root `.env` is untracked; holds secrets + `OMNI_VERSION` + `ENABLED_CONNECTORS` profiles)
 - `docker/docker-compose.override.yml` (untracked) pins locally-built custom images.
   The root `.env`, override, and their backups are runtime state and stay
@@ -121,20 +122,34 @@ channels; that is the restart/resume boundary. `fleet host cl-onyx` should show
 the scheduled slot as fresh/running and `fleet problems` should have no Omni
 problem. A realtime watcher being healthy is not sufficient evidence.
 
-## Rebase and upgrade (2026-11-07 procedure)
+## Rebase and upgrade (2026-12-11 procedure)
 
 Build and deploy scripts from the last upgrade are on cl-onyx:
 `scripts/ops/build-custom-images.sh <commit>` (copy on cl-onyx: `~/omni/build-20261108.sh`) (all 13 custom images from a release
-worktree in `~/omni/releases/<commit>`), `~/omni/deploy-20261108.sh` and
-`~/omni/rollback-20261108.sh`.
+worktree in `~/omni/releases/<commit>`), `~/omni/deploy-20261212.sh` (stop,
+pin, checkout, migrator, `up -d`, with assertions) and
+`~/omni/rollback-20261212.sh A|B1` (A: before the migrator ran; B1: after it,
+old images on the new schema with `model_usage` recreated from the dump; B2,
+a database restore, is printed). Backups and evidence of that run:
+`~/omni/backups/20261212-upgrade/` (0700).
 
-1. Rebase the deployed commit onto `upstream/master` in a new worktree and
-   branch. Telegram source-type conflicts are unions; keep Telegram's port off
-   upstream's (Telegram runs on 8000 in production).
+1. Rebase the deployed branch onto an upstream **release tag** (2026-12-11:
+   `git rebase --onto v0.1.31 d3ee3423`, i.e. onto v0.1.31 from the v0.1.28
+   fork point) in a new worktree and branch. Telegram source-type conflicts are
+   unions; keep Telegram's port off upstream's (Telegram runs on 8000 in
+   production). On 2026-12-11 the fork patch `055b3e0d` (AI `/health` probing
+   the LLM through the provider cache) was dropped: upstream #524 rewrote
+   `services/ai/routers/health.py` (liveness from in-memory state only, no
+   `llm_*` fields) and nothing reads `llm_health`.
 2. Migrations: production's applied versions are the baseline. Upstream files
    numbered at or below the fork's last applied version move up as one ordered
-   suffix (Nov 7: upstream 113–118 became 114–119). Add `'telegram'` to every
-   `sources_source_type_check` / `service_credentials_provider_check` rewrite.
+   suffix (Nov 7: upstream 113–118 became 114–119; Dec 11: upstream 119–123
+   became 120–124, applied as 120–124). **Next time:** upstream master already
+   has 124 and 125 (agent sub-runs and model tiers, unreleased on 2026-12-11);
+   they collide with the fork's applied 124 and must move to 125 and 126, with
+   any later upstream files shifted by one as well. Add `'telegram'` to every
+   `sources_source_type_check` / `service_credentials_provider_check` rewrite
+   (none of 120–124 rewrites them).
 3. Gate: export `SELECT version, success, encode(checksum,'hex') FROM
    _sqlx_migrations ORDER BY version` (psql `-At`) and a `--schema-only
    --no-owner --no-acl` dump, then run
@@ -142,10 +157,18 @@ worktree in `~/omni/releases/<commit>`), `~/omni/deploy-20261108.sh` and
    --schema-dump … --migrator-image omni-migrator-custom:<commit>
    --postgres-image paradedb/paradedb:0.24.2-pg17`.
 4. Full `pg_dump -Fc` to `~/omni/backups/` and check it with
-   `pg_restore --list` (Nov 7: 13.2 GB, about 35 minutes while serving).
+   `pg_restore --list` (Dec 11: 13.3 GB, 35 minutes while serving), then
+   restore it into a disposable `--network none` ParadeDB container and compare
+   counts with production (Dec 11: 13 minutes with `-j 2`). Expect exactly one
+   restore error, `COPY pg_catalog.pg_ivm_immv … does not exist`: production's
+   `pg_ivm` catalog is 1.9 while a fresh `CREATE EXTENSION` in the same image
+   installs 1.13, which keeps that table elsewhere. The table has 0 rows in
+   production, so nothing is lost.
 5. Deploy: stop app services (postgres, redis, caddy, docling stay up), pin
-   the override, check out the commit, run the migrator, `up -d`. About two
-   minutes of downtime.
+   the override, check out the commit, run the migrator, `up -d`. Dec 11:
+   73 seconds from stop to a healthy public `/api/v1/health`. Migration 122
+   (upstream 121) drops `model_usage`, so after the migrator a plain image
+   re-pin is no longer a clean rollback (see `rollback-20261212.sh B1`).
 
 Since upstream #448 (in v0.1.28), embedding work lives in `tasks`
 (`task_type='document_embedding'`; statuses pending, running, completed,
