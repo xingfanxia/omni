@@ -891,6 +891,32 @@ impl GoogleDriveFile {
         mapped
     }
 
+    /// Files in shared drives have no owners.
+    pub fn owner_emails(&self) -> Vec<String> {
+        self.owners
+            .iter()
+            .flatten()
+            .filter_map(|owner| owner.email_address.clone())
+            .collect()
+    }
+
+    /// True when anyone, or everyone in `company_domain`, may open the file,
+    /// whether or not it is discoverable. Only owners and writers see a file's
+    /// permissions, so a reader's listing reports false.
+    pub fn is_domain_shared(&self, company_domain: Option<&str>) -> bool {
+        self.permissions
+            .iter()
+            .flatten()
+            .any(|perm| match perm.permission_type.as_str() {
+                "anyone" => true,
+                "domain" => matches!(
+                    (perm.domain.as_deref(), company_domain),
+                    (Some(domain), Some(company)) if domain.eq_ignore_ascii_case(company)
+                ),
+                _ => false,
+            })
+    }
+
     pub fn to_connector_event(
         &self,
         sync_run_id: &str,
@@ -917,6 +943,15 @@ impl GoogleDriveFile {
                 google_drive_metadata.insert("parent_id".to_string(), json!(parent));
             }
         }
+        google_drive_metadata.insert("owners".to_string(), json!(self.owner_emails()));
+        // The syncing user is a member of the company's Workspace domain.
+        let company_domain = oauth_user_email
+            .and_then(|email| email.rsplit_once('@'))
+            .map(|(_, domain)| domain);
+        google_drive_metadata.insert(
+            "domain_shared".to_string(),
+            json!(self.is_domain_shared(company_domain)),
+        );
         extra.insert("google_drive".to_string(), json!(google_drive_metadata));
 
         let metadata = DocumentMetadata {
@@ -2125,6 +2160,135 @@ mod tests {
             }
             _ => panic!("Expected DocumentCreated event"),
         }
+    }
+
+    fn drive_doc(
+        drive_id: Option<&str>,
+        owners: Option<Vec<&str>>,
+        permissions: Vec<(&str, Option<&str>)>,
+    ) -> GoogleDriveFile {
+        GoogleDriveFile {
+            id: "file1".to_string(),
+            name: "Weekly Sync - Notes by Gemini".to_string(),
+            mime_type: "application/vnd.google-apps.document".to_string(),
+            web_view_link: None,
+            created_time: None,
+            modified_time: None,
+            size: None,
+            parents: None,
+            shared: Some(true),
+            trashed: None,
+            drive_id: drive_id.map(str::to_string),
+            inherited_permissions_disabled: None,
+            permissions: Some(
+                permissions
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (permission_type, domain))| GoogleDrivePermission {
+                        id: format!("perm{i}"),
+                        permission_type: permission_type.to_string(),
+                        email_address: None,
+                        domain: domain.map(str::to_string),
+                        role: "reader".to_string(),
+                        allow_file_discovery: Some(false),
+                        permission_details: None,
+                    })
+                    .collect(),
+            ),
+            owners: owners.map(|emails| {
+                emails
+                    .into_iter()
+                    .map(|email| Owner {
+                        id: None,
+                        email_address: Some(email.to_string()),
+                        display_name: None,
+                    })
+                    .collect()
+            }),
+        }
+    }
+
+    fn google_drive_extra(event: ConnectorEvent) -> serde_json::Value {
+        match event {
+            ConnectorEvent::DocumentCreated { metadata, .. } => {
+                metadata.extra.expect("extra populated")["google_drive"].clone()
+            }
+            _ => panic!("Expected DocumentCreated event"),
+        }
+    }
+
+    #[test]
+    fn test_drive_metadata_records_owners_and_company_domain_sharing() {
+        let file = drive_doc(
+            None,
+            Some(vec!["owner@example.com"]),
+            vec![("domain", Some("Example.com"))],
+        );
+
+        let event = file.to_connector_event(
+            "sync1",
+            "source1",
+            "content1",
+            None,
+            Some("member@example.com"),
+        );
+        match &event {
+            ConnectorEvent::DocumentCreated { permissions, .. } => {
+                assert_eq!(
+                    permissions.users,
+                    vec![
+                        "owner@example.com".to_string(),
+                        "member@example.com".to_string()
+                    ]
+                );
+                assert!(permissions.groups.is_empty());
+                assert!(!permissions.public);
+            }
+            _ => panic!("Expected DocumentCreated event"),
+        }
+        let google_drive = google_drive_extra(event);
+        assert_eq!(google_drive["owners"], json!(["owner@example.com"]));
+        assert_eq!(google_drive["domain_shared"], json!(true));
+    }
+
+    #[test]
+    fn test_drive_metadata_shared_drive_file_has_no_owners() {
+        let file = drive_doc(Some("drive1"), None, vec![]);
+
+        let google_drive = google_drive_extra(file.to_connector_event(
+            "sync1",
+            "source1",
+            "content1",
+            None,
+            Some("member@example.com"),
+        ));
+        assert_eq!(google_drive["owners"], json!([]));
+        assert_eq!(google_drive["domain_shared"], json!(false));
+        assert_eq!(google_drive["drive_id"], json!("drive1"));
+    }
+
+    #[test]
+    fn test_drive_metadata_domain_shared_needs_company_domain_or_anyone() {
+        let other_domain = drive_doc(
+            None,
+            Some(vec!["owner@example.com"]),
+            vec![("domain", Some("partner.example")), ("user", None)],
+        );
+        assert!(!other_domain.is_domain_shared(Some("example.com")));
+        assert!(!other_domain.is_domain_shared(None));
+
+        let company_domain = drive_doc(None, None, vec![("domain", Some("example.com"))]);
+        assert!(company_domain.is_domain_shared(Some("example.com")));
+        assert!(!company_domain.is_domain_shared(None));
+
+        let anyone = drive_doc(None, None, vec![("anyone", None)]);
+        assert!(anyone.is_domain_shared(None));
+
+        // A reader's listing carries no permissions.
+        let mut reader_view = drive_doc(None, Some(vec!["owner@example.com"]), vec![]);
+        reader_view.permissions = None;
+        assert!(!reader_view.is_domain_shared(Some("example.com")));
+        assert_eq!(reader_view.owner_emails(), vec!["owner@example.com"]);
     }
 
     #[test]
