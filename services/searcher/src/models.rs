@@ -90,6 +90,12 @@ pub struct SearchResponse {
     pub facets: Option<Vec<Facet>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_filters: Option<Vec<Facet>>,
+    /// The semantic part stopped at a time or scan bound (the statement's timeout,
+    /// the index scan's tuple bound, or hybrid search's semantic timeout): its
+    /// results are what was found in time, possibly fewer than asked for or none.
+    /// Sent only when true; such a response is not cached.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub semantic_cut: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

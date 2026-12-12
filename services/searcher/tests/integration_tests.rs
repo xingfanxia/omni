@@ -3546,3 +3546,268 @@ async fn test_typeahead_inactive_user_returns_empty() -> Result<()> {
     assert!(resp["results"].as_array().unwrap().is_empty());
     Ok(())
 }
+
+// ============================================================================
+// Permission-filtered semantic search: both plans
+// ============================================================================
+//
+// `SEMANTIC_EXACT_SCAN_MAX_CHUNKS` picks the plan: a caller who can read at most
+// that many chunks gets the exact scan; above it the statement walks the vector
+// index first and keeps the caller's chunks. 25,000 (the default) runs these tests
+// on the exact scan, 0 on the index-first path. The index-first path also reports
+// `semantic_cut` here, because these callers can read fewer chunks than it asks for,
+// which proves which plan ran.
+
+const EXACT_SCAN: i64 = 25_000;
+const INDEX_FIRST: i64 = 0;
+
+/// A document with one chunk embedded from `text` (the mock AI service embeds the
+/// query the same way, so searching `text` puts this chunk at distance 0).
+async fn insert_document_with_embedding(
+    pool: &sqlx::PgPool,
+    title: &str,
+    text: &str,
+    permissions: DocumentPermissions,
+) -> Result<String> {
+    let doc_id = insert_group_test_document(
+        pool,
+        &format!("ext-{}", Ulid::new()),
+        title,
+        text,
+        permissions,
+    )
+    .await;
+    let embedding = shared::test_environment::generate_test_embedding(text);
+    sqlx::query(
+        r#"
+        INSERT INTO embeddings (id, document_id, chunk_index, chunk_start_offset, chunk_end_offset, embedding, model_name, dimensions, created_at)
+        VALUES ($1, $2, 0, 0, $3, $4, 'test-model', 1024, NOW())
+        "#,
+    )
+    .bind(Ulid::new().to_string())
+    .bind(&doc_id)
+    .bind(text.chars().count() as i32)
+    .bind(&embedding)
+    .execute(pool)
+    .await?;
+    Ok(doc_id)
+}
+
+fn readable_by(users: &[&str], groups: &[&str], public: bool) -> DocumentPermissions {
+    DocumentPermissions {
+        public,
+        users: users.iter().map(|u| u.to_string()).collect(),
+        groups: groups.iter().map(|g| g.to_string()).collect(),
+    }
+}
+
+async fn flush_search_cache(fixture: &SearcherTestFixture) -> Result<()> {
+    let mut conn = fixture
+        .test_env
+        .redis_client
+        .get_multiplexed_async_connection()
+        .await?;
+    redis::cmd("FLUSHDB")
+        .query_async::<String>(&mut conn)
+        .await?;
+    Ok(())
+}
+
+async fn semantic_ids(
+    fixture: &SearcherTestFixture,
+    query: &str,
+    mode: &str,
+    user: &str,
+) -> Result<(Vec<String>, bool)> {
+    flush_search_cache(fixture).await?;
+    let (status, body) = fixture
+        .search_with_user(query, Some(mode), Some(20), Some(user))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{mode} search as {user}: {body}");
+    let cut = body["semantic_cut"].as_bool().unwrap_or(false);
+    Ok((result_document_ids(&body), cut))
+}
+
+#[tokio::test]
+async fn test_semantic_search_never_returns_an_unreadable_nearest_vector() -> Result<()> {
+    let query = "confidential northwind acquisition terms and closing timeline";
+    for (plan, threshold) in [("exact scan", EXACT_SCAN), ("index first", INDEX_FIRST)] {
+        let fixture = SearcherTestFixture::new_with_config(|config| {
+            config.semantic_exact_scan_max_chunks = threshold
+        })
+        .await?;
+        let pool = fixture.test_env.db_pool.pool();
+
+        // The nearest vector to the query: alice's private document, at distance 0.
+        let secret = insert_document_with_embedding(
+            pool,
+            "Northwind acquisition terms",
+            query,
+            readable_by(&["alice@example.com"], &[], false),
+        )
+        .await?;
+        // Also unreadable to bob: shared with a group he is not in.
+        let group_only = insert_document_with_embedding(
+            pool,
+            "Northwind closing timeline",
+            "confidential northwind acquisition closing timeline for the board",
+            readable_by(&[], &["board@example.com"], false),
+        )
+        .await?;
+        let shared_doc = insert_document_with_embedding(
+            pool,
+            "Northwind acquisition overview",
+            "northwind acquisition overview and timeline summary",
+            readable_by(&[], &[], true),
+        )
+        .await?;
+        insert_document_with_embedding(
+            pool,
+            "Cafeteria menu",
+            "weekly cafeteria menu with soup and salad",
+            readable_by(&["bob@example.com"], &[], false),
+        )
+        .await?;
+
+        for mode in ["semantic", "hybrid"] {
+            let (ids, cut) = semantic_ids(&fixture, query, mode, "bob@example.com").await?;
+            assert!(
+                !ids.contains(&secret) && !ids.contains(&group_only),
+                "{plan}, {mode}: bob got a document he may not read: {ids:?}"
+            );
+            assert!(
+                ids.contains(&shared_doc),
+                "{plan}, {mode}: bob should find the public document: {ids:?}"
+            );
+            if mode == "semantic" {
+                assert_eq!(
+                    cut,
+                    threshold == INDEX_FIRST,
+                    "{plan}: semantic_cut tells which plan ran"
+                );
+            }
+        }
+
+        // The owner still gets her document first.
+        let (ids, _) = semantic_ids(&fixture, query, "semantic", "alice@example.com").await?;
+        assert_eq!(
+            ids.first(),
+            Some(&secret),
+            "{plan}: alice should get her own document first: {ids:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_semantic_search_drops_a_document_whose_permission_is_revoked() -> Result<()> {
+    let direct_query = "q3 vendor renewal negotiation notes for the storage contract";
+    let group_query = "incident review for the payment gateway outage last tuesday";
+    for (plan, threshold) in [("exact scan", EXACT_SCAN), ("index first", INDEX_FIRST)] {
+        let fixture = SearcherTestFixture::new_with_config(|config| {
+            config.semantic_exact_scan_max_chunks = threshold
+        })
+        .await?;
+        let pool = fixture.test_env.db_pool.pool();
+
+        let direct = insert_document_with_embedding(
+            pool,
+            "Vendor renewal notes",
+            direct_query,
+            readable_by(&["bob@example.com"], &[], false),
+        )
+        .await?;
+        let via_group = insert_document_with_embedding(
+            pool,
+            "Gateway incident review",
+            group_query,
+            readable_by(&[], &["oncall@example.com"], false),
+        )
+        .await?;
+        insert_document_with_embedding(
+            pool,
+            "Public handbook",
+            "employee handbook public holidays and leave policy",
+            readable_by(&[], &[], true),
+        )
+        .await?;
+        let groups = GroupRepository::new(pool);
+        let oncall = groups
+            .upsert_group(TEST_SOURCE_ID, "oncall@example.com", Some("On-call"), None)
+            .await?;
+        groups
+            .sync_group_members(&oncall.id, &["bob@example.com".into()])
+            .await?;
+
+        let (ids, _) = semantic_ids(&fixture, direct_query, "semantic", "bob@example.com").await?;
+        assert_eq!(
+            ids.first(),
+            Some(&direct),
+            "{plan}: bob reads it before the revocation"
+        );
+        let (ids, _) = semantic_ids(&fixture, group_query, "semantic", "bob@example.com").await?;
+        assert_eq!(
+            ids.first(),
+            Some(&via_group),
+            "{plan}: bob reads it through his group"
+        );
+
+        // Revoke: the document is now alice's only, and bob leaves the group.
+        sqlx::query("UPDATE documents SET permissions = $2::jsonb WHERE id = $1")
+            .bind(&direct)
+            .bind(serde_json::to_value(readable_by(
+                &["alice@example.com"],
+                &[],
+                false,
+            ))?)
+            .execute(pool)
+            .await?;
+        groups.sync_group_members(&oncall.id, &[]).await?;
+
+        for mode in ["semantic", "hybrid"] {
+            let (ids, _) = semantic_ids(&fixture, direct_query, mode, "bob@example.com").await?;
+            assert!(
+                !ids.contains(&direct),
+                "{plan}, {mode}: revoked document returned: {ids:?}"
+            );
+            let (ids, _) = semantic_ids(&fixture, group_query, mode, "bob@example.com").await?;
+            assert!(
+                !ids.contains(&via_group),
+                "{plan}, {mode}: document of a group bob left returned: {ids:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_semantic_only_search_returns_a_cut_result_at_the_time_bound() -> Result<()> {
+    // Statement timeout = 300 ms + the searcher's 500 ms margin.
+    let fixture =
+        SearcherTestFixture::new_with_config(|config| config.semantic_search_timeout_ms = 300)
+            .await?;
+    let pool = fixture.test_env.db_pool.pool();
+    let query = "quarterly capacity planning for the west region";
+    insert_document_with_embedding(pool, "Capacity plan", query, readable_by(&[], &[], true))
+        .await?;
+
+    // Hold a lock that blocks the semantic statement past its timeout.
+    let mut blocker = pool.begin().await?;
+    sqlx::query("LOCK TABLE embeddings IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *blocker)
+        .await?;
+    let (ids, cut) = semantic_ids(&fixture, query, "semantic", "bob@example.com").await?;
+    blocker.rollback().await?;
+
+    assert!(ids.is_empty(), "nothing was found in time: {ids:?}");
+    assert!(cut, "the response must say the semantic search was cut");
+
+    // Not cached: the same request completes once the lock is gone.
+    let (status, body) = fixture
+        .search_with_user(query, Some("semantic"), Some(20), Some("bob@example.com"))
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!result_document_ids(&body).is_empty(), "{body}");
+    assert!(body.get("semantic_cut").is_none(), "{body}");
+    Ok(())
+}

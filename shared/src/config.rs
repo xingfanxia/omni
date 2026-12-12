@@ -26,6 +26,10 @@ pub struct SearcherConfig {
     pub rag_context_window: i32,
     pub recency_boost_weight: f32,
     pub recency_half_life_days: f32,
+    /// Permission-filtered semantic search reads every chunk the caller may read
+    /// and orders them exactly while there are at most this many; beyond that it
+    /// walks the vector index and keeps the caller's chunks (approximate).
+    pub semantic_exact_scan_max_chunks: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -201,6 +205,15 @@ impl SearcherConfig {
                 process::exit(1);
             });
 
+        let semantic_exact_scan_max_chunks =
+            get_optional_env("SEMANTIC_EXACT_SCAN_MAX_CHUNKS", "25000")
+                .parse::<u32>()
+                .unwrap_or_else(|_| {
+                    eprintln!("ERROR: Invalid value for SEMANTIC_EXACT_SCAN_MAX_CHUNKS");
+                    eprintln!("Must be a non-negative integer");
+                    process::exit(1);
+                }) as i64;
+
         Self {
             database,
             redis,
@@ -211,6 +224,7 @@ impl SearcherConfig {
             rag_context_window,
             recency_boost_weight,
             recency_half_life_days,
+            semantic_exact_scan_max_chunks,
         }
     }
 }

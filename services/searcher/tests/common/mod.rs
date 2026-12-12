@@ -26,11 +26,17 @@ pub struct SearcherTestFixture {
 
 impl SearcherTestFixture {
     pub async fn new() -> Result<Self> {
+        Self::new_with_config(|_| {}).await
+    }
+
+    /// A fixture whose searcher config `adjust` changes first (for example the
+    /// exact-scan threshold or the semantic timeout).
+    pub async fn new_with_config(adjust: impl FnOnce(&mut SearcherConfig)) -> Result<Self> {
         let test_env = TestEnvironment::new().await?;
 
         // Create test AI client and config
         let ai_client = AIClient::new(test_env.mock_ai_server.base_url.clone());
-        let config = SearcherConfig {
+        let mut config = SearcherConfig {
             port: 8002,
             database: test_env.database_config(),
             redis: test_env.redis_config(),
@@ -40,7 +46,9 @@ impl SearcherTestFixture {
             rag_context_window: 2,
             recency_boost_weight: 0.2,
             recency_half_life_days: 30.0,
+            semantic_exact_scan_max_chunks: 25_000,
         };
+        adjust(&mut config);
 
         // Create content storage using PostgresStorage directly
         let content_storage: Arc<dyn ObjectStorage> =

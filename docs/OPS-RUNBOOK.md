@@ -21,12 +21,13 @@ _Last verified: 2026-12-12 (search fix `7cc065ee`: searcher, indexer and the che
   `1ee73678`). Drive documents carry
   `metadata.extra.google_drive.owners` (Drive owners' emails, empty in shared
   drives) and `.domain_shared`. Only that container was recreated
-  (`~/omni/deploy-drive-owners.sh final`). That script asserts that at least 12
-  images are pinned at `:50935fd4`, which is no longer true since the search
-  fix, so update its checks before using any of its modes again. Existing
+  (`~/omni/deploy-drive-owners.sh final`). Its `window` and `final` modes are
+  retired since 2026-12-13 (both ran on 2026-12-11); `rollback` (the connector
+  back to `:50935fd4`) remains and now only checks that the override changes in
+  the connector's pin, so later releases do not break it. Existing
   documents get the keys only when re-emitted: a full sync of the Drive source
-  with `GOOGLE_MAX_AGE_DAYS` lowered for that one run
-  (`deploy-drive-owners.sh window`, then `final`) limits the re-emit to
+  with `GOOGLE_MAX_AGE_DAYS` lowered for that one run (what `window` then
+  `final` did) limits the re-emit to
   recently modified files. Until the search fix every re-emitted document was
   re-embedded (the model lookup read NULL); since then only documents without
   an embedding of the current model are, so a full sync no longer re-embeds
@@ -165,8 +166,9 @@ a database restore, is printed). Backups and evidence of that run:
    suffix (Nov 7: upstream 113–118 became 114–119; Dec 11: upstream 119–123
    became 120–124, applied as 120–124). **Next time:** upstream master already
    has 124 and 125 (agent sub-runs and model tiers, unreleased on 2026-12-11);
-   they collide with the fork's applied 124 and must move to 125 and 126, with
-   any later upstream files shifted by one as well. Add `'telegram'` to every
+   they collide with the fork's 124 and 125 (125 is the fork's halfvec index,
+   `fix/semantic-search-permission`) and must move to 126 and 127, with
+   any later upstream files shifted by two as well. Add `'telegram'` to every
    `sources_source_type_check` / `service_credentials_provider_check` rewrite
    (none of 120–124 rewrites them).
 3. Gate: export `SELECT version, success, encode(checksum,'hex') FROM
@@ -227,31 +229,76 @@ disposable end-to-end kit are in `~/omni/backups/search-fix/`.
   - How it was built: by hand on 2026-12-12 between 07:06 and 07:25Z, with
     `CREATE INDEX CONCURRENTLY` (`~/omni/index-halfvec-20261212.sql`:
     `maintenance_work_mem` 7GB, no parallel workers, 5.4 GB on disk).
-  - It is in no migration. `pg_dump` keeps it, but a database rebuilt from
-    migrations lacks it: semantic search then scans `embeddings` and the
-    statement timeout cuts it off.
+  - Migration 125 (`services/migrations/125_create_embeddings_halfvec_1536_index.sql`)
+    creates it on a database built from migrations: one
+    `CREATE INDEX CONCURRENTLY IF NOT EXISTS`, outside a transaction (first
+    line `-- no-transaction`, which sqlx honours). Where an index of that name
+    exists it builds nothing: a brief SHARE UPDATE EXCLUSIVE lock on
+    `embeddings` (it waits for a running VACUUM or DDL there), a notice, and
+    the migration is recorded. It skips an INVALID index of that name too
+    (an interrupted build): drop it and rerun. On a database that already
+    holds many 1536-d embeddings, build the index by hand first as above
+    (the migration would build it at the default `maintenance_work_mem`,
+    for hours); the migration then skips.
+  - Production records 125 when `~/omni/deploy-search-permission.sh` runs the
+    migrator; the script checks the index keeps its OID and filenode. From
+    then on a migrator image older than 125 refuses to run ("previously
+    applied but is missing"), and every service waits for the migrator, so
+    keep the migrator pinned at a commit that holds 125
+    (`~/omni/rollback-search-fix.sh` refuses unless told how).
   - The searcher orders by `(e.embedding::halfvec(N)) <=> $1::halfvec(N)`
     with `e.dimensions = N` written as a literal, which is the index's
     expression and predicate.
+  - Some query vectors land in a small cut-off part of the HNSW graph: for one
+    test query the index scan ends after 107 tuples whatever `ef_search` is
+    (85 of them one repeated vector). Such a query gets at most those rows,
+    admin or not. Many identical embeddings (boilerplate chunks) cause this.
 - **Per-statement settings.** The semantic statement runs in its own
   transaction with `SET LOCAL` (via `set_config`):
   - `statement_timeout` = `SEMANTIC_SEARCH_TIMEOUT_MS` + 500 ms (1.5 s in
     production);
   - `hnsw.ef_search` = 2 x LIMIT, kept between 100 and 1000;
   - `hnsw.iterative_scan = relaxed_order`, because source, permission and
-    deletion filters apply after the index scan;
+    deletion filters apply after the index scan; `hnsw.max_scan_tuples =
+    20000` (pgvector's default, explicit);
   - `plan_cache_mode = force_custom_plan`, because a generic plan cannot see
-    the LIMIT and sorts all of `embeddings`.
-- **Permission-filtered searches do not use the index (open).** These are web
-  UI and in-app sessions, and public-scope API keys; admin-scope keys do use
-  it. pg_search prices `@@@` outside its own scan at
-  `paradedb.per_tuple_cost` = 1e8 per tuple, so the planner starts from the
-  BM25 permission scan on `documents` and sorts every embedding the user may
-  read.
-  - Users who can read little get exact results in about 0.2 s.
-  - A user who can read about 21k documents exceeds the 1.5 s statement
-    timeout. Hybrid search then returns full-text results only, ai-answer uses
-    full-text context, and semantic-only mode returns HTTP 500.
+    the LIMIT and sorts all of `embeddings`;
+  - `jit = off`: pg_search's cost estimates push a permission-filtered
+    statement over `jit_above_cost`, and compiling took 150-250 ms, longer
+    than running it. Other statements that touch pg_search (full-text,
+    facets) are likely affected too; not measured;
+  - `max_parallel_workers_per_gather = 0`: each worker repeats the pg_search
+    scan's fixed startup (70-300 ms depending on the BM25 index's segments);
+  - `work_mem = 256MB`, so the planner hashes the caller's readable document
+    ids (it estimates every permission query at the index's whole document
+    count, live and deleted); the memory used is the real set.
+- **Permission-filtered semantic search** (branch
+  `fix/semantic-search-permission`, deployed with
+  `~/omni/deploy-search-permission.sh`): web UI and in-app sessions, and
+  non-admin API keys. One statement (`permission_filtered_semantic_sql` in
+  `search_repository.rs`):
+  - `readable`: the documents the caller may read, by the same
+    `generate_permission_filter` text as every other search, used once, with
+    the deletion, source and content-type filters.
+  - `reach`: the caller's chunks, counted up to
+    `SEMANTIC_EXACT_SCAN_MAX_CHUNKS` + 1 (default 25,000; to change it, set
+    it in the override's searcher `environment`).
+  - Up to that many: every readable chunk, ordered by exact distance
+    (today's users who read about 120 documents: under 10 ms).
+  - Beyond it: the HNSW index in distance order, keeping chunks of readable
+    documents, refilled by the iterative scan until 60 pass or 20,000 tuples
+    are read (the user who reads about 24k documents: about 55 ms warm,
+    approximate like the admin search).
+  - Fewer than asked for on that path, or the statement timeout, sets
+    `"semantic_cut": true` in the response (otherwise absent); such a
+    response is not cached. Semantic-only mode then returns what was found
+    with HTTP 200, no longer HTTP 500. Hybrid sets it when its semantic part
+    timed out.
+  - Measurements, plans and recall: team-context-service
+    `scratch/reports/omni-upgrade/SEARCH-PERMISSION.md`.
+- **Search response cache.** Responses are cached for 5 minutes per query
+  and caller address (not groups). A document whose permission was revoked
+  can still come back from the cache until then, in every mode.
 - **Postgres memory.**
   - Limits: 4 CPUs and 12 GiB, from `OMNI_POSTGRES_CPUS=4.0` and
     `OMNI_POSTGRES_MEMORY=12g` in `.env`.
@@ -266,7 +313,8 @@ disposable end-to-end kit are in `~/omni/backups/search-fix/`.
 A restart empties `shared_buffers`. A recreated container's page cache does
 not hold the 5.4 GB index either. One HNSW search reads hundreds of random
 index pages, and cold that takes longer than the 1.5 s statement timeout. So
-until the index is cached, semantic-only searches fail with HTTP 500 and
+until the index is cached, semantic-only searches return no results with
+`"semantic_cut": true` (HTTP 500 before `fix/semantic-search-permission`) and
 hybrid searches lose their semantic half. On 2026-12-12 the deploy's
 post-check failed this way four times in a row. Reading the index files once
 (27 s) fixed it.

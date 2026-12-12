@@ -34,6 +34,32 @@ const HALFVEC_INDEX_MAX_DIMS: usize = 4_000;
 const HNSW_EF_SEARCH_MIN: i64 = 100;
 const HNSW_EF_SEARCH_MAX: i64 = 1_000;
 
+/// `hnsw.max_scan_tuples` for the semantic query (pgvector's default, set
+/// explicitly): how many tuples an iterative index scan reads before it stops,
+/// whether or not LIMIT rows have passed the filters.
+const HNSW_MAX_SCAN_TUPLES: i64 = 20_000;
+
+/// `work_mem` for the semantic query. The index-first branch of the
+/// permission-filtered statement tests each candidate against the readable
+/// documents through a hashed SubPlan, which the planner only chooses when its row
+/// estimate fits in hash memory; pg_search estimates every permission query at
+/// about the index's total document count (live and deleted), far above the real
+/// set. Memory actually used is the real set: at most every document id.
+const SEMANTIC_WORK_MEM: &str = "256MB";
+
+/// SQLSTATE `query_canceled`: here, the semantic statement's `statement_timeout`.
+const QUERY_CANCELED: &str = "57014";
+
+/// What `find_similar_with_filters` found.
+pub struct SimilarChunks {
+    pub chunks: Vec<ChunkResult>,
+    /// The search stopped at a bound before it had `(limit + offset) * 3`
+    /// candidates: the index-first scan's `hnsw.max_scan_tuples` (then `chunks`
+    /// holds what it found), or the statement's `statement_timeout` (then `chunks`
+    /// is empty). The caller reports it.
+    pub cut: bool,
+}
+
 #[derive(FromRow)]
 pub struct SearchHit {
     #[sqlx(flatten)]
@@ -515,7 +541,9 @@ impl SearchDocumentRepository {
     /// `model_name` is the model that embedded the query (the AI service returns it
     /// with the vector); only embeddings of that model are comparable.
     /// `statement_timeout_ms` bounds the statement in Postgres: a caller's timeout
-    /// drops the future, not the running query.
+    /// drops the future, not the running query. With a `user_email`, the statement
+    /// is `permission_filtered_semantic_sql`: an exact scan for a caller who can read
+    /// at most `exact_scan_max_chunks` chunks, the vector index first beyond that.
     pub async fn find_similar_with_filters(
         &self,
         embedding: Vec<f32>,
@@ -530,131 +558,42 @@ impl SearchDocumentRepository {
         recency_boost_weight: f32,
         recency_half_life_days: f32,
         statement_timeout_ms: u64,
-    ) -> Result<Vec<ChunkResult>, DatabaseError> {
+        exact_scan_max_chunks: i64,
+    ) -> Result<SimilarChunks, DatabaseError> {
         let dims = embedding.len();
         let vector = Vector::from(embedding);
 
-        let mut where_conditions = Vec::new();
-
-        // The dimension is a literal (the query vector's length, never user input)
-        // so the planner can match a partial index's `dimensions = N` predicate,
-        // which it cannot prove from a bind parameter in a generic plan.
-        where_conditions.push(format!("e.dimensions = {dims}"));
-
         // Fixed bind slots: $1=vector, $2=limit, $3=offset, $4=model_name,
         // $5=recency_boost_weight, $6=recency_half_life_days.
-        // Dynamic filters (document_id, source_types, content_types) start at $7.
+        // Document filters (document_id, source_types, content_types) start at $7.
+        let mut document_conditions = Vec::new();
         let mut bind_index = 7;
 
-        // Only embeddings made by the model that embedded the query. (The current
-        // provider's config is stored encrypted, so SQL cannot read its model.)
-        where_conditions.push("e.model_name = $4".to_string());
-
         if document_id.is_some() {
-            where_conditions.push(format!("e.document_id = ${}", bind_index));
+            document_conditions.push(format!("d.id = ${}", bind_index));
             bind_index += 1;
         }
 
-        if let Some(src) = source_types {
-            if !src.is_empty() {
-                where_conditions.push(format!(
-                    "d.source_id IN (SELECT id FROM sources WHERE source_type = ANY(${}))",
-                    bind_index
-                ));
-                bind_index += 1;
-            }
+        if source_types.is_some_and(|src| !src.is_empty()) {
+            document_conditions.push(format!(
+                "d.source_id IN (SELECT id FROM sources WHERE source_type = ANY(${}))",
+                bind_index
+            ));
+            bind_index += 1;
         }
 
-        if let Some(ct) = content_types {
-            if !ct.is_empty() {
-                where_conditions.push(format!("d.content_type = ANY(${})", bind_index));
-            }
+        if content_types.is_some_and(|ct| !ct.is_empty()) {
+            document_conditions.push(format!("d.content_type = ANY(${})", bind_index));
         }
 
-        if let Some(email) = user_email {
-            where_conditions.push(generate_permission_filter(email, user_groups));
-        }
+        let permission_filter =
+            user_email.map(|email| generate_permission_filter(email, user_groups));
 
-        let where_clause = format!("WHERE {}", where_conditions.join(" AND "));
-
-        // Order by the halfvec index expression so the HNSW index can serve the
-        // ORDER BY ... LIMIT; the distance returned stays full precision.
-        let order_by = if dims <= HALFVEC_INDEX_MAX_DIMS {
-            format!("(e.embedding::halfvec({dims})) <=> $1::halfvec({dims})")
-        } else {
-            "e.embedding <=> $1".to_string()
-        };
-
-        // Recency-boosted vector search (mirrors the FTS approach).
-        // First materialize top vector candidates, then rerank by recency and
-        // dedupe by the same `(source_type, external_id)` key used for FTS.
-        let recency_expr = format!(
-            "(1.0 + $5::double precision * EXP(\
-                -EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - COALESCE(\
-                    CASE WHEN c.doc_metadata->>'updated_at' IS NOT NULL \
-                         AND pg_input_is_valid(c.doc_metadata->>'updated_at', 'timestamptz') \
-                    THEN (c.doc_metadata->>'updated_at')::timestamptz END, \
-                    c.doc_updated_at))) \
-                / (86400.0 * $6::double precision)))::real"
-        );
-
-        let query_str = format!(
-            r#"
-            WITH candidates AS MATERIALIZED (
-                SELECT
-                    e.document_id,
-                    e.embedding <=> $1 as distance,
-                    e.chunk_start_offset,
-                    e.chunk_end_offset,
-                    e.chunk_index,
-                    d.external_id,
-                    d.updated_at as doc_updated_at,
-                    d.metadata as doc_metadata,
-                    s.source_type
-                FROM embeddings e
-                JOIN documents d ON e.document_id = d.id
-                JOIN sources s ON s.id = d.source_id AND NOT s.is_deleted
-                {where_clause}
-                ORDER BY {order_by}
-                LIMIT ($2 + $3) * 3
-            ),
-            scored_candidates AS (
-                SELECT
-                    c.document_id,
-                    c.distance / {recency_expr} as distance,
-                    c.chunk_start_offset,
-                    c.chunk_end_offset,
-                    c.chunk_index,
-                    c.external_id,
-                    c.doc_updated_at,
-                    c.source_type
-                FROM candidates c
-            ),
-            deduped_candidates AS (
-                SELECT document_id, distance, chunk_start_offset, chunk_end_offset, chunk_index
-                FROM (
-                    SELECT sc.*,
-                           ROW_NUMBER() OVER (
-                               PARTITION BY sc.source_type, sc.external_id
-                               ORDER BY sc.distance ASC, sc.doc_updated_at DESC, sc.document_id, sc.chunk_index
-                           ) AS dedupe_rank
-                    FROM scored_candidates sc
-                ) ranked_candidates
-                WHERE dedupe_rank = 1
-            )
-            SELECT
-                dc.document_id,
-                dc.distance,
-                dc.chunk_start_offset,
-                dc.chunk_end_offset,
-                dc.chunk_index
-            FROM deduped_candidates dc
-            ORDER BY distance
-            LIMIT $2 OFFSET $3
-            "#,
-            where_clause = where_clause,
-            order_by = order_by,
-            recency_expr = recency_expr,
+        let query_str = semantic_sql(
+            dims,
+            &document_conditions,
+            permission_filter.as_deref(),
+            exact_scan_max_chunks,
         );
 
         let mut query = sqlx::query(&query_str)
@@ -685,39 +624,66 @@ impl SearchDocumentRepository {
         // statement only. Source, permission and deletion filters apply after the
         // HNSW scan, so an iterative scan keeps reading the index until LIMIT rows
         // pass them (or hnsw.max_scan_tuples is reached); relaxed order is fine
-        // because the CTE is materialized and re-sorted below. A generic plan
+        // because the candidates are materialized and re-sorted. A generic plan
         // cannot see the LIMIT and sorts the whole table instead of using the
         // index, so the prepared statement is always planned with its values.
+        // JIT off: pg_search's cost estimates put the permission-filtered statement
+        // far above jit_above_cost, and compiling it took longer than running it
+        // (measured 150-250 ms per statement). No parallel workers: each would
+        // repeat the pg_search scan's fixed startup cost.
         let ef_search = ((limit + offset) * 3 * 2).clamp(HNSW_EF_SEARCH_MIN, HNSW_EF_SEARCH_MAX);
         let mut tx = self.pool.begin().await?;
         sqlx::query(
             "SELECT set_config('statement_timeout', $1, true), \
                     set_config('hnsw.ef_search', $2, true), \
                     set_config('hnsw.iterative_scan', 'relaxed_order', true), \
-                    set_config('plan_cache_mode', 'force_custom_plan', true)",
+                    set_config('hnsw.max_scan_tuples', $3, true), \
+                    set_config('plan_cache_mode', 'force_custom_plan', true), \
+                    set_config('jit', 'off', true), \
+                    set_config('max_parallel_workers_per_gather', '0', true), \
+                    set_config('work_mem', $4, true)",
         )
         .bind(format!("{statement_timeout_ms}ms"))
         .bind(ef_search.to_string())
+        .bind(HNSW_MAX_SCAN_TUPLES.to_string())
+        .bind(SEMANTIC_WORK_MEM)
         .execute(&mut *tx)
         .await?;
-        let results = query.fetch_all(&mut *tx).await?;
+        let results = match query.fetch_all(&mut *tx).await {
+            Ok(results) => results,
+            // The time bound: nothing was found in time. The transaction rolls back
+            // when `tx` is dropped.
+            Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some(QUERY_CANCELED) => {
+                return Ok(SimilarChunks {
+                    chunks: Vec::new(),
+                    cut: true,
+                });
+            }
+            Err(e) => return Err(e.into()),
+        };
         tx.commit().await?;
-        let chunk_results = results
-            .into_iter()
-            .map(|row| {
-                let distance: Option<f64> = row.get("distance");
-                let similarity = (1.0 - distance.unwrap_or(1.0)) as f32;
-                ChunkResult {
-                    document_id: row.get("document_id"),
-                    similarity_score: similarity,
-                    chunk_start_offset: row.get("chunk_start_offset"),
-                    chunk_end_offset: row.get("chunk_end_offset"),
-                    chunk_index: row.get("chunk_index"),
-                }
-            })
-            .collect();
 
-        Ok(chunk_results)
+        // Every row carries the statement's `cut`; a statement that found nothing
+        // returns one row with only `cut`.
+        let mut cut = false;
+        let mut chunks = Vec::with_capacity(results.len());
+        for row in results {
+            cut |= row.try_get::<Option<bool>, _>("cut")?.unwrap_or(false);
+            let Some(document_id) = row.try_get::<Option<String>, _>("document_id")? else {
+                continue;
+            };
+            let distance: Option<f64> = row.get("distance");
+            let similarity = (1.0 - distance.unwrap_or(1.0)) as f32;
+            chunks.push(ChunkResult {
+                document_id,
+                similarity_score: similarity,
+                chunk_start_offset: row.get("chunk_start_offset"),
+                chunk_end_offset: row.get("chunk_end_offset"),
+                chunk_index: row.get("chunk_index"),
+            });
+        }
+
+        Ok(SimilarChunks { chunks, cut })
     }
 
     pub async fn get_facet_counts(
@@ -909,6 +875,247 @@ fn generate_permission_filter(user_email: &str, user_groups: &[String]) -> Strin
     document::generate_permission_filter(user_email, user_groups)
 }
 
+/// The semantic statement. Its columns: `document_id, distance, chunk_start_offset,
+/// chunk_end_offset, chunk_index, cut`. `document_conditions` are on the document
+/// (alias `d`); `permission_filter` is `generate_permission_filter`'s text for the
+/// caller, `None` for admin access.
+fn semantic_sql(
+    dims: usize,
+    document_conditions: &[String],
+    permission_filter: Option<&str>,
+    exact_scan_max_chunks: i64,
+) -> String {
+    // The dimension is a literal (the query vector's length, never user input) so
+    // the planner can match a partial index's `dimensions = N` predicate, which it
+    // cannot prove from a bind parameter in a generic plan. Only embeddings made by
+    // the model that embedded the query ($4). (The current provider's config is
+    // stored encrypted, so SQL cannot read its model.)
+    let embedding_condition = format!("e.dimensions = {dims} AND e.model_name = $4");
+    match permission_filter {
+        None => unfiltered_semantic_sql(dims, &embedding_condition, document_conditions),
+        Some(permission_filter) => permission_filtered_semantic_sql(
+            dims,
+            &embedding_condition,
+            document_conditions,
+            permission_filter,
+            exact_scan_max_chunks,
+        ),
+    }
+}
+
+/// Order by the halfvec index expression so the HNSW index can serve the
+/// ORDER BY ... LIMIT; the distance returned stays full precision.
+fn distance_order(alias: &str, dims: usize) -> String {
+    if dims <= HALFVEC_INDEX_MAX_DIMS {
+        format!("({alias}.embedding::halfvec({dims})) <=> $1::halfvec({dims})")
+    } else {
+        format!("{alias}.embedding <=> $1")
+    }
+}
+
+/// Admin access, no permission filter: the vector index in distance order; the
+/// document filters apply after the scan, which an iterative scan refills.
+fn unfiltered_semantic_sql(
+    dims: usize,
+    embedding_condition: &str,
+    document_conditions: &[String],
+) -> String {
+    let mut conditions = vec![embedding_condition.to_string()];
+    conditions.extend(document_conditions.iter().cloned());
+    format!(
+        r#"
+            WITH candidates AS MATERIALIZED (
+                SELECT
+                    e.document_id,
+                    e.embedding <=> $1 as distance,
+                    e.chunk_start_offset,
+                    e.chunk_end_offset,
+                    e.chunk_index,
+                    d.external_id,
+                    d.updated_at as doc_updated_at,
+                    d.metadata as doc_metadata,
+                    s.source_type
+                FROM embeddings e
+                JOIN documents d ON e.document_id = d.id
+                JOIN sources s ON s.id = d.source_id AND NOT s.is_deleted
+                WHERE {where_clause}
+                ORDER BY {order_by}
+                LIMIT ($2 + $3) * 3
+            ),
+            {ranking}
+            SELECT
+                dc.document_id,
+                dc.distance,
+                dc.chunk_start_offset,
+                dc.chunk_end_offset,
+                dc.chunk_index,
+                FALSE AS cut
+            FROM deduped_candidates dc
+            ORDER BY distance
+            LIMIT $2 OFFSET $3
+            "#,
+        where_clause = conditions.join(" AND "),
+        order_by = distance_order("e", dims),
+        ranking = ranking_ctes(),
+    )
+}
+
+/// With a permission filter. The filter (the caller's `generate_permission_filter`
+/// text, its only use in the statement) is evaluated by Postgres once, on the
+/// documents' current rows, into `readable`, together with the deletion and
+/// document filters; every candidate chunk belongs to a document in `readable`
+/// (same statement, same snapshot). Then:
+/// - `reach` counts the caller's chunks, stopping after `exact_scan_max_chunks + 1`.
+/// - Up to that many: every one of them is read and ordered by exact distance
+///   (today's result; cost grows with the count).
+/// - Beyond it: the vector index in distance order, keeping chunks whose document is
+///   in `readable` (a hashed SubPlan; `IS TRUE` keeps the planner from turning the
+///   IN into a join that would read every readable chunk). The iterative scan refills
+///   until LIMIT rows pass or `hnsw.max_scan_tuples`; fewer rows than LIMIT then
+///   sets `cut`. Approximate, like the admin search.
+/// Each branch runs only when its gate holds (one-time filters on `reach`).
+fn permission_filtered_semantic_sql(
+    dims: usize,
+    embedding_condition: &str,
+    document_conditions: &[String],
+    permission_filter: &str,
+    exact_scan_max_chunks: i64,
+) -> String {
+    let mut readable_conditions = document_conditions.to_vec();
+    readable_conditions.push(permission_filter.to_string());
+    format!(
+        r#"
+            WITH readable AS MATERIALIZED (
+                SELECT d.id
+                FROM documents d
+                JOIN sources s ON s.id = d.source_id AND NOT s.is_deleted
+                WHERE {readable_where}
+            ),
+            reach AS MATERIALIZED (
+                SELECT count(*) AS chunks
+                FROM (
+                    SELECT 1
+                    FROM readable r
+                    CROSS JOIN LATERAL (
+                        SELECT 1
+                        FROM embeddings e
+                        WHERE e.document_id = r.id AND {embedding_condition}
+                        OFFSET 0
+                    ) c
+                    LIMIT {max_chunks} + 1
+                ) counted
+            ),
+            nearest AS MATERIALIZED (
+                (
+                    SELECT c.id
+                    FROM readable r
+                    CROSS JOIN LATERAL (
+                        SELECT e.id, e.embedding
+                        FROM embeddings e
+                        WHERE e.document_id = r.id AND {embedding_condition}
+                        OFFSET 0
+                    ) c
+                    WHERE (SELECT chunks FROM reach) <= {max_chunks}
+                    ORDER BY {exact_order}
+                    LIMIT ($2 + $3) * 3
+                )
+                UNION ALL
+                (
+                    SELECT e.id
+                    FROM embeddings e
+                    WHERE (SELECT chunks FROM reach) > {max_chunks}
+                      AND {embedding_condition}
+                      AND (e.document_id IN (SELECT id FROM readable)) IS TRUE
+                    ORDER BY {index_order}
+                    LIMIT ($2 + $3) * 3
+                )
+            ),
+            candidates AS MATERIALIZED (
+                SELECT
+                    e.document_id,
+                    e.embedding <=> $1 as distance,
+                    e.chunk_start_offset,
+                    e.chunk_end_offset,
+                    e.chunk_index,
+                    d.external_id,
+                    d.updated_at as doc_updated_at,
+                    d.metadata as doc_metadata,
+                    s.source_type
+                FROM nearest n
+                JOIN embeddings e ON e.id = n.id
+                JOIN documents d ON d.id = e.document_id
+                JOIN sources s ON s.id = d.source_id
+            ),
+            {ranking},
+            page AS (
+                SELECT document_id, distance, chunk_start_offset, chunk_end_offset, chunk_index
+                FROM deduped_candidates
+                ORDER BY distance
+                LIMIT $2 OFFSET $3
+            ),
+            outcome AS (
+                SELECT (SELECT chunks FROM reach) > {max_chunks}
+                       AND (SELECT count(*) FROM nearest) < ($2 + $3) * 3 AS cut
+            )
+            SELECT
+                p.document_id,
+                p.distance,
+                p.chunk_start_offset,
+                p.chunk_end_offset,
+                p.chunk_index,
+                o.cut
+            FROM outcome o
+            LEFT JOIN page p ON TRUE
+            ORDER BY p.distance
+            "#,
+        readable_where = readable_conditions.join(" AND "),
+        embedding_condition = embedding_condition,
+        max_chunks = exact_scan_max_chunks,
+        exact_order = distance_order("c", dims),
+        index_order = distance_order("e", dims),
+        ranking = ranking_ctes(),
+    )
+}
+
+/// `scored_candidates` and `deduped_candidates` over `candidates`: recency-boosted
+/// vector search (mirrors the FTS approach), rerank by recency and dedupe by the
+/// same `(source_type, external_id)` key used for FTS.
+fn ranking_ctes() -> String {
+    let recency_expr = "(1.0 + $5::double precision * EXP(\
+                -EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - COALESCE(\
+                    CASE WHEN c.doc_metadata->>'updated_at' IS NOT NULL \
+                         AND pg_input_is_valid(c.doc_metadata->>'updated_at', 'timestamptz') \
+                    THEN (c.doc_metadata->>'updated_at')::timestamptz END, \
+                    c.doc_updated_at))) \
+                / (86400.0 * $6::double precision)))::real";
+    format!(
+        r#"scored_candidates AS (
+                SELECT
+                    c.document_id,
+                    c.distance / {recency_expr} as distance,
+                    c.chunk_start_offset,
+                    c.chunk_end_offset,
+                    c.chunk_index,
+                    c.external_id,
+                    c.doc_updated_at,
+                    c.source_type
+                FROM candidates c
+            ),
+            deduped_candidates AS (
+                SELECT document_id, distance, chunk_start_offset, chunk_end_offset, chunk_index
+                FROM (
+                    SELECT sc.*,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY sc.source_type, sc.external_id
+                               ORDER BY sc.distance ASC, sc.doc_updated_at DESC, sc.document_id, sc.chunk_index
+                           ) AS dedupe_rank
+                    FROM scored_candidates sc
+                ) ranked_candidates
+                WHERE dedupe_rank = 1
+            )"#
+    )
+}
+
 // TODO: use tantivy crate for query string validation
 fn build_tantivy_query(terms: &[String], original_query: &str) -> String {
     let mut clauses = Vec::new();
@@ -1063,5 +1270,58 @@ fn build_common_filters(
 
     if let Some(email) = user_email {
         filters.push(generate_permission_filter(email, user_groups));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn filter() -> String {
+        generate_permission_filter("alice@example.com", &["team@example.com".to_string()])
+    }
+
+    #[test]
+    fn permission_filter_is_used_once_and_verbatim() {
+        let filter = filter();
+        let sql = semantic_sql(1536, &[], Some(&filter), 25_000);
+        assert_eq!(sql.matches(filter.as_str()).count(), 1);
+        // No other pg_search predicate: the permission check exists in one form only.
+        assert_eq!(sql.matches("@@@").count(), 1);
+    }
+
+    #[test]
+    fn document_filters_and_permission_select_the_readable_documents() {
+        let filter = filter();
+        let conditions = vec![
+            "d.id = $7".to_string(),
+            "d.content_type = ANY($8)".to_string(),
+        ];
+        let sql = semantic_sql(1536, &conditions, Some(&filter), 25_000);
+        assert!(sql.contains(&format!(
+            "WHERE d.id = $7 AND d.content_type = ANY($8) AND {filter}"
+        )));
+        // Both branches take their chunks from `readable`; candidates only from them.
+        assert!(sql.contains("(e.document_id IN (SELECT id FROM readable)) IS TRUE"));
+        assert_eq!(sql.matches("FROM readable r").count(), 2);
+        assert!(sql.contains("FROM nearest n"));
+    }
+
+    #[test]
+    fn branches_are_gated_on_the_chunk_count() {
+        let sql = semantic_sql(1536, &[], Some(&filter()), 25_000);
+        assert!(sql.contains("LIMIT 25000 + 1"));
+        assert!(sql.contains("WHERE (SELECT chunks FROM reach) <= 25000"));
+        assert!(sql.contains("WHERE (SELECT chunks FROM reach) > 25000"));
+        assert!(sql.contains("ORDER BY (e.embedding::halfvec(1536)) <=> $1::halfvec(1536)"));
+        assert!(sql.contains("ORDER BY (c.embedding::halfvec(1536)) <=> $1::halfvec(1536)"));
+    }
+
+    #[test]
+    fn admin_access_has_no_permission_predicate() {
+        let sql = semantic_sql(1536, &["d.id = $7".to_string()], None, 25_000);
+        assert!(!sql.contains("@@@"));
+        assert!(!sql.contains("readable"));
+        assert!(sql.contains("WHERE e.dimensions = 1536 AND e.model_name = $4 AND d.id = $7"));
     }
 }

@@ -316,8 +316,8 @@ impl SearchEngine {
         let search_future = async {
             let start_ts = Instant::now();
             let res = match request.search_mode() {
-                SearchMode::Fulltext => {
-                    self.fulltext_search(
+                SearchMode::Fulltext => self
+                    .fulltext_search(
                         &search_repo,
                         &request,
                         &filtered_source_ids,
@@ -327,13 +327,13 @@ impl SearchEngine {
                         request.offset(),
                     )
                     .await
-                }
+                    .map(|(results, total_count)| (results, total_count, false)),
                 SearchMode::Semantic => {
-                    let results = self
+                    let (results, semantic_cut) = self
                         .semantic_search(&request, &user_groups, request.limit(), request.offset())
                         .await?;
                     let total_count = results.len() as i64;
-                    Ok((results, total_count))
+                    Ok((results, total_count, semantic_cut))
                 }
                 SearchMode::Hybrid => {
                     self.hybrid_search(&request, &user_groups, tantivy_query.as_deref())
@@ -375,7 +375,7 @@ impl SearchEngine {
         };
 
         let (search_result, facets) = tokio::join!(search_future, unfiltered_facets_future);
-        let (mut results, total_count) = search_result?;
+        let (mut results, total_count, semantic_cut) = search_result?;
 
         // Apply source boost for implicit source words (e.g. "standup slack")
         if !parsed.boosted_source_types.is_empty() {
@@ -467,12 +467,16 @@ impl SearchEngine {
             } else {
                 Some(active_filters)
             },
+            semantic_cut,
         };
 
-        // Cache the response for 5 minutes
-        if let Ok(mut conn) = self.redis_client.get_multiplexed_async_connection().await {
-            if let Ok(response_json) = serde_json::to_string(&response) {
-                let _: Result<(), _> = conn.set_ex(&cache_key, response_json, 300).await;
+        // Cache the response for 5 minutes, unless a bound cut its semantic part:
+        // the same request may complete once the bound no longer bites.
+        if !response.semantic_cut {
+            if let Ok(mut conn) = self.redis_client.get_multiplexed_async_connection().await {
+                if let Ok(response_json) = serde_json::to_string(&response) {
+                    let _: Result<(), _> = conn.set_ex(&cache_key, response_json, 300).await;
+                }
             }
         }
 
@@ -585,13 +589,15 @@ impl SearchEngine {
         Ok((results, total_count))
     }
 
+    /// The results, and whether a time or scan bound cut the search short
+    /// (`SimilarChunks::cut`): then the results are what was found.
     async fn semantic_search(
         &self,
         request: &SearchRequest,
         user_groups: &[String],
         limit: i64,
         offset: i64,
-    ) -> Result<Vec<SearchResult>> {
+    ) -> Result<(Vec<SearchResult>, bool)> {
         let start_time = Instant::now();
         info!("Performing semantic search for query: '{}'", request.query);
 
@@ -606,7 +612,7 @@ impl SearchEngine {
         // Recency boost is applied in SQL (inside find_similar_with_filters)
         // by over-fetching candidates and re-ranking with an exponential decay
         // factor, consistent with how FTS handles recency in search_repository.
-        let chunk_results = search_repo
+        let found = search_repo
             .find_similar_with_filters(
                 query_embedding,
                 &model_name,
@@ -620,8 +626,18 @@ impl SearchEngine {
                 self.config.recency_boost_weight,
                 self.config.recency_half_life_days,
                 self.semantic_statement_timeout_ms(),
+                self.config.semantic_exact_scan_max_chunks,
             )
             .await?;
+        let semantic_cut = found.cut;
+        if semantic_cut {
+            info!(
+                "Semantic search cut short by a time or scan bound after {}ms, returning the {} chunks found",
+                start_time.elapsed().as_millis(),
+                found.chunks.len()
+            );
+        }
+        let chunk_results = found.chunks;
 
         // Get unique document IDs and batch fetch documents
         let document_ids: Vec<String> = chunk_results
@@ -702,7 +718,7 @@ impl SearchEngine {
             "Semantic search completed in {}ms",
             start_time.elapsed().as_millis()
         );
-        Ok(results)
+        Ok((results, semantic_cut))
     }
 
     fn extract_chunk_from_content(
@@ -880,6 +896,7 @@ impl SearchEngine {
             query: request.query.clone(),
             facets: None,
             active_filters: None,
+            semantic_cut: false,
         })
     }
 
@@ -902,7 +919,7 @@ impl SearchEngine {
             info!("Query provided, hybrid search within document");
             let search_repo = SearchDocumentRepository::new(self.db_pool.pool());
             let tantivy_query = search_repo.build_query_text(&request.query).await?;
-            let (results, _total_count) = self
+            let (results, _total_count, _semantic_cut) = self
                 .hybrid_search(request, &user_groups, tantivy_query.as_deref())
                 .await?;
             results
@@ -1000,7 +1017,7 @@ impl SearchEngine {
         let content_types = request.content_types.as_deref();
 
         // Recency boost is applied in SQL (see find_similar_with_filters).
-        let chunk_results = search_repo
+        let found = search_repo
             .find_similar_with_filters(
                 query_embedding,
                 &model_name,
@@ -1014,8 +1031,16 @@ impl SearchEngine {
                 self.config.recency_boost_weight,
                 self.config.recency_half_life_days,
                 self.semantic_statement_timeout_ms(),
+                self.config.semantic_exact_scan_max_chunks,
             )
             .await?;
+        if found.cut {
+            info!(
+                "Semantic search for RAG cut short by a time or scan bound, using the {} chunks found",
+                found.chunks.len()
+            );
+        }
+        let chunk_results = found.chunks;
 
         // Group chunks by document_id
         let mut document_chunks: HashMap<String, Vec<&ChunkResult>> = HashMap::new();
@@ -1105,12 +1130,14 @@ impl SearchEngine {
         Ok(results)
     }
 
+    /// The fused results, the full-text total, and whether a time or scan bound cut
+    /// the semantic part short (including this function's own semantic timeout).
     async fn hybrid_search(
         &self,
         request: &SearchRequest,
         user_groups: &[String],
         tantivy_query: Option<&str>,
-    ) -> Result<(Vec<SearchResult>, i64)> {
+    ) -> Result<(Vec<SearchResult>, i64, bool)> {
         info!("Performing hybrid search for query: '{}'", request.query);
         let start_time = Instant::now();
 
@@ -1134,7 +1161,7 @@ impl SearchEngine {
         let semantic_search = async {
             // Embeddings are optional, so without a provider this is a keyword search.
             if !embedding_providers.has_active_provider().await? {
-                return Ok(vec![]);
+                return Ok((vec![], false));
             }
             self.semantic_search(request, user_groups, candidate_limit, 0)
                 .await
@@ -1150,18 +1177,18 @@ impl SearchEngine {
         let (fts_results, fts_total_count) = fts_results?;
 
         // Handle semantic search timeout gracefully
-        let semantic_results = match semantic_results {
-            Ok(Ok(results)) => results,
+        let (semantic_results, semantic_cut) = match semantic_results {
+            Ok(Ok(found)) => found,
             Ok(Err(e)) => {
                 info!("Semantic search failed: {}, falling back to FTS only", e);
-                vec![]
+                (vec![], false)
             }
             Err(_) => {
                 info!(
                     "Semantic search timed out after {}ms, falling back to FTS only",
                     self.config.semantic_search_timeout_ms
                 );
-                vec![]
+                (vec![], true)
             }
         };
         info!("Retrieved {} results from FTS", fts_results.len());
@@ -1253,7 +1280,7 @@ impl SearchEngine {
             "Hybrid search completed in {}ms",
             start_time.elapsed().as_millis()
         );
-        Ok((final_results, fts_total_count))
+        Ok((final_results, fts_total_count, semantic_cut))
     }
 
     /// Collapse an already-ranked result list by the same generic dedupe key
