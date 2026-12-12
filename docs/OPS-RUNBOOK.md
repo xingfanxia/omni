@@ -281,14 +281,18 @@ disposable end-to-end kit are in `~/omni/backups/search-fix/`.
     `generate_permission_filter` text as every other search, used once, with
     the deletion, source and content-type filters.
   - `reach`: the caller's chunks, counted up to
-    `SEMANTIC_EXACT_SCAN_MAX_CHUNKS` + 1 (default 25,000; to change it, set
-    it in the override's searcher `environment`).
-  - Up to that many: every readable chunk, ordered by exact distance
-    (today's users who read about 120 documents: under 10 ms).
+    `SEMANTIC_EXACT_SCAN_MAX_CHUNKS` + 1 (default 100,000, about 6% of all
+    chunks; to change it, set it in the override's searcher `environment`).
+  - Up to that many: every readable chunk, ordered by exact distance, the
+    same work as before (warm on 2026-12-12: about 0.15 s for the users who
+    read about 120 documents, nearly all of it the pg_search permission
+    scan's startup; 0.55-0.75 s for test callers with 67k-79k chunks).
   - Beyond it: the HNSW index in distance order, keeping chunks of readable
     documents, refilled by the iterative scan until 60 pass or 20,000 tuples
-    are read (the user who reads about 24k documents: about 55 ms warm,
-    approximate like the admin search).
+    are read (the user who reads about 24k documents, 178k chunks: 0.11-0.14 s
+    warm; approximate like the admin search). Not lower: a test caller with
+    67k chunks clustered away from the query ran into the 20,000-tuple bound
+    on cold index pages and took over 10 s, where the exact scan takes 0.55 s.
   - Fewer than asked for on that path, or the statement timeout, sets
     `"semantic_cut": true` in the response (otherwise absent); such a
     response is not cached. Semantic-only mode then returns what was found

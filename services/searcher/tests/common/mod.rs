@@ -46,7 +46,7 @@ impl SearcherTestFixture {
             rag_context_window: 2,
             recency_boost_weight: 0.2,
             recency_half_life_days: 30.0,
-            semantic_exact_scan_max_chunks: 25_000,
+            semantic_exact_scan_max_chunks: 100_000,
         };
         adjust(&mut config);
 

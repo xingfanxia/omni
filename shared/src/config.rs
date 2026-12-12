@@ -206,7 +206,7 @@ impl SearcherConfig {
             });
 
         let semantic_exact_scan_max_chunks =
-            get_optional_env("SEMANTIC_EXACT_SCAN_MAX_CHUNKS", "25000")
+            get_optional_env("SEMANTIC_EXACT_SCAN_MAX_CHUNKS", "100000")
                 .parse::<u32>()
                 .unwrap_or_else(|_| {
                     eprintln!("ERROR: Invalid value for SEMANTIC_EXACT_SCAN_MAX_CHUNKS");

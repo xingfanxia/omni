@@ -1284,7 +1284,7 @@ mod tests {
     #[test]
     fn permission_filter_is_used_once_and_verbatim() {
         let filter = filter();
-        let sql = semantic_sql(1536, &[], Some(&filter), 25_000);
+        let sql = semantic_sql(1536, &[], Some(&filter), 100_000);
         assert_eq!(sql.matches(filter.as_str()).count(), 1);
         // No other pg_search predicate: the permission check exists in one form only.
         assert_eq!(sql.matches("@@@").count(), 1);
@@ -1297,7 +1297,7 @@ mod tests {
             "d.id = $7".to_string(),
             "d.content_type = ANY($8)".to_string(),
         ];
-        let sql = semantic_sql(1536, &conditions, Some(&filter), 25_000);
+        let sql = semantic_sql(1536, &conditions, Some(&filter), 100_000);
         assert!(sql.contains(&format!(
             "WHERE d.id = $7 AND d.content_type = ANY($8) AND {filter}"
         )));
@@ -1309,17 +1309,17 @@ mod tests {
 
     #[test]
     fn branches_are_gated_on_the_chunk_count() {
-        let sql = semantic_sql(1536, &[], Some(&filter()), 25_000);
-        assert!(sql.contains("LIMIT 25000 + 1"));
-        assert!(sql.contains("WHERE (SELECT chunks FROM reach) <= 25000"));
-        assert!(sql.contains("WHERE (SELECT chunks FROM reach) > 25000"));
+        let sql = semantic_sql(1536, &[], Some(&filter()), 100_000);
+        assert!(sql.contains("LIMIT 100000 + 1"));
+        assert!(sql.contains("WHERE (SELECT chunks FROM reach) <= 100000"));
+        assert!(sql.contains("WHERE (SELECT chunks FROM reach) > 100000"));
         assert!(sql.contains("ORDER BY (e.embedding::halfvec(1536)) <=> $1::halfvec(1536)"));
         assert!(sql.contains("ORDER BY (c.embedding::halfvec(1536)) <=> $1::halfvec(1536)"));
     }
 
     #[test]
     fn admin_access_has_no_permission_predicate() {
-        let sql = semantic_sql(1536, &["d.id = $7".to_string()], None, 25_000);
+        let sql = semantic_sql(1536, &["d.id = $7".to_string()], None, 100_000);
         assert!(!sql.contains("@@@"));
         assert!(!sql.contains("readable"));
         assert!(sql.contains("WHERE e.dimensions = 1536 AND e.model_name = $4 AND d.id = $7"));

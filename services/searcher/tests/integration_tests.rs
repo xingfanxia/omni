@@ -3553,12 +3553,12 @@ async fn test_typeahead_inactive_user_returns_empty() -> Result<()> {
 //
 // `SEMANTIC_EXACT_SCAN_MAX_CHUNKS` picks the plan: a caller who can read at most
 // that many chunks gets the exact scan; above it the statement walks the vector
-// index first and keeps the caller's chunks. 25,000 (the default) runs these tests
+// index first and keeps the caller's chunks. 100,000 (the default) runs these tests
 // on the exact scan, 0 on the index-first path. The index-first path also reports
 // `semantic_cut` here, because these callers can read fewer chunks than it asks for,
 // which proves which plan ran.
 
-const EXACT_SCAN: i64 = 25_000;
+const EXACT_SCAN: i64 = 100_000;
 const INDEX_FIRST: i64 = 0;
 
 /// A document with one chunk embedded from `text` (the mock AI service embeds the
