@@ -54,13 +54,13 @@ services:
     image: paradedb/paradedb:0.24.2-pg17 # fork: 0.24.0 rejects searcher join shape (Unsupported query shape); 0.24.2 fixes alternate join shapes
     <<: *resources-critical
     cpus: ${OMNI_POSTGRES_CPUS:-1.0}
-    mem_limit: ${OMNI_POSTGRES_MEMORY:-3g}
+    mem_limit: ${OMNI_POSTGRES_MEMORY:-12g} # fork: must stay well above shared_buffers below
     shm_size: ${OMNI_POSTGRES_SHM_SIZE:-2g}
     container_name: omni-postgres
     command:
       - "postgres"
       - "-c"
-      - "shared_buffers=1GB"
+      - "shared_buffers=4GB" # fork: search hot set (BM25 index, documents) > 1GB; needs OMNI_POSTGRES_MEMORY >= 8g (12g in production). Anonymous shared memory (shared_memory_type=mmap), not /dev/shm
       - "-c"
       - "max_parallel_workers_per_gather=2"
       - "-c"

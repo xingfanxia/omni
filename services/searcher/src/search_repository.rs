@@ -23,6 +23,17 @@ const FACET_CANDIDATE_LIMIT: i64 = 10_000;
 /// as displayed fulltext hits.
 const MIN_SCORE_RATIO: f32 = 0.15;
 
+/// halfvec HNSW indexes support up to 4,000 dimensions (pgvector). Up to that,
+/// the semantic query orders by `(embedding::halfvec(N)) <=> $1::halfvec(N)`, the
+/// expression of a partial index `... WHERE dimensions = N`; above it, by the
+/// plain distance. Without an index for N the query is still correct, only slow.
+const HALFVEC_INDEX_MAX_DIMS: usize = 4_000;
+
+/// `hnsw.ef_search` for the semantic query: at least twice its LIMIT (pgvector's
+/// advice), within this range (1,000 is the setting's maximum).
+const HNSW_EF_SEARCH_MIN: i64 = 100;
+const HNSW_EF_SEARCH_MAX: i64 = 1_000;
+
 #[derive(FromRow)]
 pub struct SearchHit {
     #[sqlx(flatten)]
@@ -501,9 +512,14 @@ impl SearchDocumentRepository {
             .collect())
     }
 
+    /// `model_name` is the model that embedded the query (the AI service returns it
+    /// with the vector); only embeddings of that model are comparable.
+    /// `statement_timeout_ms` bounds the statement in Postgres: a caller's timeout
+    /// drops the future, not the running query.
     pub async fn find_similar_with_filters(
         &self,
         embedding: Vec<f32>,
+        model_name: &str,
         source_types: Option<&[SourceType]>,
         content_types: Option<&[String]>,
         limit: i64,
@@ -513,25 +529,26 @@ impl SearchDocumentRepository {
         document_id: Option<&str>,
         recency_boost_weight: f32,
         recency_half_life_days: f32,
+        statement_timeout_ms: u64,
     ) -> Result<Vec<ChunkResult>, DatabaseError> {
-        let dims = embedding.len() as i16;
+        let dims = embedding.len();
         let vector = Vector::from(embedding);
 
         let mut where_conditions = Vec::new();
 
-        // Filter to matching dimensions so the partial HNSW index is used
-        where_conditions.push(format!("e.dimensions = ${}", 4));
+        // The dimension is a literal (the query vector's length, never user input)
+        // so the planner can match a partial index's `dimensions = N` predicate,
+        // which it cannot prove from a bind parameter in a generic plan.
+        where_conditions.push(format!("e.dimensions = {dims}"));
 
-        // Fixed bind slots: $1=vector, $2=limit, $3=offset, $4=dims,
+        // Fixed bind slots: $1=vector, $2=limit, $3=offset, $4=model_name,
         // $5=recency_boost_weight, $6=recency_half_life_days.
         // Dynamic filters (document_id, source_types, content_types) start at $7.
         let mut bind_index = 7;
 
-        // Filter by the current active embedding model via subquery
-        where_conditions.push(
-            "e.model_name = (SELECT config->>'model' FROM embedding_providers WHERE is_current = TRUE AND is_deleted = FALSE LIMIT 1)"
-                .to_string(),
-        );
+        // Only embeddings made by the model that embedded the query. (The current
+        // provider's config is stored encrypted, so SQL cannot read its model.)
+        where_conditions.push("e.model_name = $4".to_string());
 
         if document_id.is_some() {
             where_conditions.push(format!("e.document_id = ${}", bind_index));
@@ -559,6 +576,14 @@ impl SearchDocumentRepository {
         }
 
         let where_clause = format!("WHERE {}", where_conditions.join(" AND "));
+
+        // Order by the halfvec index expression so the HNSW index can serve the
+        // ORDER BY ... LIMIT; the distance returned stays full precision.
+        let order_by = if dims <= HALFVEC_INDEX_MAX_DIMS {
+            format!("(e.embedding::halfvec({dims})) <=> $1::halfvec({dims})")
+        } else {
+            "e.embedding <=> $1".to_string()
+        };
 
         // Recency-boosted vector search (mirrors the FTS approach).
         // First materialize top vector candidates, then rerank by recency and
@@ -590,7 +615,7 @@ impl SearchDocumentRepository {
                 JOIN documents d ON e.document_id = d.id
                 JOIN sources s ON s.id = d.source_id AND NOT s.is_deleted
                 {where_clause}
-                ORDER BY e.embedding <=> $1
+                ORDER BY {order_by}
                 LIMIT ($2 + $3) * 3
             ),
             scored_candidates AS (
@@ -628,6 +653,7 @@ impl SearchDocumentRepository {
             LIMIT $2 OFFSET $3
             "#,
             where_clause = where_clause,
+            order_by = order_by,
             recency_expr = recency_expr,
         );
 
@@ -635,7 +661,7 @@ impl SearchDocumentRepository {
             .bind(&vector)
             .bind(limit)
             .bind(offset)
-            .bind(dims)
+            .bind(model_name)
             .bind(recency_boost_weight as f64)
             .bind(recency_half_life_days as f64);
 
@@ -655,7 +681,27 @@ impl SearchDocumentRepository {
             }
         }
 
-        let results = query.fetch_all(&self.pool).await?;
+        // Transaction-local settings (set_config(..., true) is SET LOCAL) for this
+        // statement only. Source, permission and deletion filters apply after the
+        // HNSW scan, so an iterative scan keeps reading the index until LIMIT rows
+        // pass them (or hnsw.max_scan_tuples is reached); relaxed order is fine
+        // because the CTE is materialized and re-sorted below. A generic plan
+        // cannot see the LIMIT and sorts the whole table instead of using the
+        // index, so the prepared statement is always planned with its values.
+        let ef_search = ((limit + offset) * 3 * 2).clamp(HNSW_EF_SEARCH_MIN, HNSW_EF_SEARCH_MAX);
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "SELECT set_config('statement_timeout', $1, true), \
+                    set_config('hnsw.ef_search', $2, true), \
+                    set_config('hnsw.iterative_scan', 'relaxed_order', true), \
+                    set_config('plan_cache_mode', 'force_custom_plan', true)",
+        )
+        .bind(format!("{statement_timeout_ms}ms"))
+        .bind(ef_search.to_string())
+        .execute(&mut *tx)
+        .await?;
+        let results = query.fetch_all(&mut *tx).await?;
+        tx.commit().await?;
         let chunk_results = results
             .into_iter()
             .map(|row| {

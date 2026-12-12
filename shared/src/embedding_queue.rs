@@ -8,6 +8,7 @@ use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use time::Duration;
+use tracing::warn;
 
 use crate::{
     db::repositories::EmbeddingProviderRepository,
@@ -120,18 +121,33 @@ impl EmbeddingQueue {
             return Ok(Vec::new());
         }
 
+        // The provider's config is stored encrypted, so the model is resolved
+        // here, not in SQL. If it cannot be, NULL keeps the earlier behaviour
+        // (every document counts as missing embeddings) rather than failing the
+        // indexer's batch.
+        let model_name = match self.provider_repo.current_model().await {
+            Ok(Some(model_name)) => Some(model_name),
+            Ok(None) => {
+                warn!(
+                    "Current embedding provider's config names no model; queueing all {} documents for embedding",
+                    document_ids.len()
+                );
+                None
+            }
+            Err(error) => {
+                warn!(
+                    "Could not read the current embedding model ({error:#}); queueing all {} documents for embedding",
+                    document_ids.len()
+                );
+                None
+            }
+        };
+
         let candidates: Vec<String> = sqlx::query_scalar(
             r#"
-            WITH active_provider AS (
-                SELECT config->>'model' AS model_name
-                FROM embedding_providers
-                WHERE is_current = TRUE AND is_deleted = FALSE
-                LIMIT 1
-            )
             SELECT DISTINCT d.id
             FROM UNNEST($1::text[]) AS input(document_id)
             JOIN documents d ON d.id = input.document_id
-            CROSS JOIN active_provider provider
             WHERE NOT EXISTS (
                 SELECT 1 FROM tasks q
                 WHERE q.task_type = $2
@@ -141,13 +157,14 @@ impl EmbeddingQueue {
             AND NOT EXISTS (
                 SELECT 1 FROM embeddings e
                 WHERE e.document_id = d.id
-                  AND e.model_name = provider.model_name
+                  AND e.model_name = $3
             )
             ORDER BY d.id
             "#,
         )
         .bind(&document_ids)
         .bind(DOCUMENT_EMBEDDING_TASK_TYPE)
+        .bind(model_name)
         .fetch_all(&self.pool)
         .await?;
 

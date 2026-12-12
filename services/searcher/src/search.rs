@@ -47,6 +47,14 @@ pub struct SearchEngine {
 impl SearchEngine {
     const CONTENT_SIZE_THRESHOLD: usize = 50_000; // 50KB threshold
 
+    /// The semantic statement's `statement_timeout` is the searcher's semantic
+    /// timeout plus this margin, so a statement that timeout abandoned stops.
+    const SEMANTIC_STATEMENT_TIMEOUT_MARGIN_MS: u64 = 500;
+
+    fn semantic_statement_timeout_ms(&self) -> u64 {
+        self.config.semantic_search_timeout_ms + Self::SEMANTIC_STATEMENT_TIMEOUT_MARGIN_MS
+    }
+
     pub async fn new(
         db_pool: DatabasePool,
         redis_client: RedisClient,
@@ -587,7 +595,7 @@ impl SearchEngine {
         let start_time = Instant::now();
         info!("Performing semantic search for query: '{}'", request.query);
 
-        let query_embedding = self.generate_query_embedding(&request.query).await?;
+        let (query_embedding, model_name) = self.generate_query_embedding(&request.query).await?;
 
         let search_repo = SearchDocumentRepository::new(self.db_pool.pool());
         let doc_repo = DocumentRepository::new(self.db_pool.pool());
@@ -601,6 +609,7 @@ impl SearchEngine {
         let chunk_results = search_repo
             .find_similar_with_filters(
                 query_embedding,
+                &model_name,
                 sources,
                 content_types,
                 limit,
@@ -610,6 +619,7 @@ impl SearchEngine {
                 request.document_id.as_deref(),
                 self.config.recency_boost_weight,
                 self.config.recency_half_life_days,
+                self.semantic_statement_timeout_ms(),
             )
             .await?;
 
@@ -940,7 +950,9 @@ impl SearchEngine {
         Ok(results)
     }
 
-    async fn generate_query_embedding(&self, query: &str) -> Result<Vec<f32>> {
+    /// The query's vector and the name of the model that made it, as the AI
+    /// service reports it (the same name it stores in `embeddings.model_name`).
+    async fn generate_query_embedding(&self, query: &str) -> Result<(Vec<f32>, String)> {
         debug!("Generating query embeddings for query '{}'", query);
         let embeddings = self
             .ai_client
@@ -954,7 +966,14 @@ impl SearchEngine {
             .await?;
         if let Some(first_embedding) = embeddings.first() {
             if let Some(first_chunk) = first_embedding.chunk_embeddings.first() {
-                return Ok(first_chunk.clone());
+                let model_name = first_embedding
+                    .model_name
+                    .clone()
+                    .filter(|name| !name.is_empty())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("AI service returned no embedding model name")
+                    })?;
+                return Ok((first_chunk.clone(), model_name));
             }
         }
         Err(anyhow::anyhow!("Failed to generate embedding for query"))
@@ -972,7 +991,7 @@ impl SearchEngine {
             request.query
         );
 
-        let query_embedding = self.generate_query_embedding(&request.query).await?;
+        let (query_embedding, model_name) = self.generate_query_embedding(&request.query).await?;
         let search_repo = SearchDocumentRepository::new(self.db_pool.pool());
         let embedding_repo = EmbeddingRepository::new(self.db_pool.pool());
         let doc_repo = DocumentRepository::new(self.db_pool.pool());
@@ -984,6 +1003,7 @@ impl SearchEngine {
         let chunk_results = search_repo
             .find_similar_with_filters(
                 query_embedding,
+                &model_name,
                 sources,
                 content_types,
                 request.limit(),
@@ -993,6 +1013,7 @@ impl SearchEngine {
                 None,
                 self.config.recency_boost_weight,
                 self.config.recency_half_life_days,
+                self.semantic_statement_timeout_ms(),
             )
             .await?;
 
@@ -1031,6 +1052,7 @@ impl SearchEngine {
                         &document_id,
                         &chunk_indices,
                         self.config.rag_context_window,
+                        &model_name,
                     )
                     .await?;
 
@@ -1392,10 +1414,22 @@ impl SearchEngine {
             )
             .await?;
 
-        // Get semantic search results enhanced with expanded context for RAG
-        let semantic_results = self
+        // Get semantic search results enhanced with expanded context for RAG.
+        // Optional, as in hybrid search: a failed or timed-out semantic statement
+        // (statement_timeout) leaves the full-text context.
+        let semantic_results = match self
             .get_enhanced_semantic_results_for_rag(&request, &user_groups)
-            .await?;
+            .await
+        {
+            Ok(results) => results,
+            Err(e) => {
+                info!(
+                    "Semantic search for RAG failed: {}, using full-text context only",
+                    e
+                );
+                vec![]
+            }
+        };
 
         // Combine semantic and fulltext context
         let mut combined_results = Vec::new();
