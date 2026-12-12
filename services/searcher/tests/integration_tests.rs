@@ -3811,3 +3811,200 @@ async fn test_semantic_only_search_returns_a_cut_result_at_the_time_bound() -> R
     assert!(body.get("semantic_cut").is_none(), "{body}");
     Ok(())
 }
+
+// ============================================================================
+// The index-first plan through the real HNSW index (1536 dimensions)
+// ============================================================================
+//
+// The tests above embed with the mock AI service (1024 dimensions), which no index serves,
+// so their index-first plan sorts. Here the query vectors are 1536-dimension and migration
+// 125's halfvec index is there; the search runs on a connection where sequential scans,
+// bitmap scans and sorts are disabled, so the planner's only ordered path is the HNSW index,
+// and the index's scan counter proves it was used.
+
+/// A deterministic pseudo-random 1536-dimension vector, components in -0.5..0.5.
+fn vector_1536(seed: u64) -> Vec<f32> {
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..1536)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+        })
+        .collect()
+}
+
+/// `v` nudged towards another direction: nearer to `v` than any unrelated vector.
+fn near(v: &[f32], seed: u64) -> Vec<f32> {
+    v.iter()
+        .zip(vector_1536(seed))
+        .map(|(a, b)| a + 0.05 * b)
+        .collect()
+}
+
+async fn insert_document_1536(
+    pool: &sqlx::PgPool,
+    title: &str,
+    permissions: DocumentPermissions,
+    vector: &[f32],
+) -> Result<String> {
+    let doc_id = insert_group_test_document(
+        pool,
+        &format!("ext-{}", Ulid::new()),
+        title,
+        title,
+        permissions,
+    )
+    .await;
+    sqlx::query(
+        r#"
+        INSERT INTO embeddings (id, document_id, chunk_index, chunk_start_offset, chunk_end_offset, embedding, model_name, dimensions, created_at)
+        VALUES ($1, $2, 0, 0, $3, $4, 'test-model', 1536, NOW())
+        "#,
+    )
+    .bind(Ulid::new().to_string())
+    .bind(&doc_id)
+    .bind(title.chars().count() as i32)
+    .bind(vector)
+    .execute(pool)
+    .await?;
+    Ok(doc_id)
+}
+
+/// Scans of the halfvec index so far, after flushing this connection's pending statistics.
+async fn hnsw_scans(pool: &sqlx::PgPool) -> Result<i64> {
+    sqlx::query("SELECT pg_stat_force_next_flush()")
+        .execute(pool)
+        .await?;
+    Ok(sqlx::query_scalar(
+        "SELECT idx_scan FROM pg_stat_user_indexes WHERE indexrelname = 'idx_embeddings_halfvec_1536'",
+    )
+    .fetch_one(pool)
+    .await?)
+}
+
+#[tokio::test]
+async fn test_index_first_plan_through_the_hnsw_index_keeps_the_permission_boundary() -> Result<()>
+{
+    use omni_searcher::search_repository::SearchDocumentRepository;
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+    use std::str::FromStr;
+
+    let fixture = SearcherTestFixture::new().await?;
+    let pool = fixture.test_env.db_pool.pool();
+    // Migration 125 created the index on this fresh database.
+    let valid: bool = sqlx::query_scalar(
+        "SELECT indisvalid FROM pg_index WHERE indexrelid = 'idx_embeddings_halfvec_1536'::regclass",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert!(valid, "migration 125's index must exist and be valid");
+
+    let q = vector_1536(1);
+    let q2 = vector_1536(2);
+    // The nearest vector to q: alice's private document; the next one: a group bob is not in.
+    let secret = insert_document_1536(
+        pool,
+        "Alice only",
+        readable_by(&["alice@example.com"], &[], false),
+        &q,
+    )
+    .await?;
+    let board = insert_document_1536(
+        pool,
+        "Board only",
+        readable_by(&[], &["board@example.com"], false),
+        &near(&q, 3),
+    )
+    .await?;
+    let bobs = insert_document_1536(
+        pool,
+        "Bob only",
+        readable_by(&["bob@example.com"], &[], false),
+        &q2,
+    )
+    .await?;
+    for i in 0..150 {
+        insert_document_1536(
+            pool,
+            &format!("Public {i}"),
+            readable_by(&[], &[], true),
+            &vector_1536(100 + i),
+        )
+        .await?;
+    }
+    sqlx::query("ANALYZE embeddings").execute(pool).await?;
+
+    // One connection, so its statistics can be flushed and read back.
+    let options = PgConnectOptions::from_str(&fixture.test_env.database_config().database_url)?
+        .options([
+            ("enable_seqscan", "off"),
+            ("enable_bitmapscan", "off"),
+            ("enable_sort", "off"),
+        ]);
+    let forced = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await?;
+    let repo = SearchDocumentRepository::new(&forced);
+    // Threshold 0: every caller with a readable chunk takes the index-first plan.
+    let search = |vector: &Vec<f32>, email: &'static str| {
+        repo.find_similar_with_filters(
+            vector.clone(),
+            "test-model",
+            None,
+            None,
+            20,
+            0,
+            Some(email),
+            &[],
+            None,
+            0.0,
+            30.0,
+            30_000,
+            0,
+        )
+    };
+    let ids = |found: &omni_searcher::search_repository::SimilarChunks| -> Vec<String> {
+        found.chunks.iter().map(|c| c.document_id.clone()).collect()
+    };
+
+    let scans = hnsw_scans(&forced).await?;
+    let found = search(&q, "bob@example.com").await?;
+    assert!(
+        hnsw_scans(&forced).await? > scans,
+        "the index-first plan must scan the HNSW index"
+    );
+    let bob_ids = ids(&found);
+    assert!(!bob_ids.is_empty() && !found.cut, "bob reads 151 chunks");
+    assert!(
+        !bob_ids.contains(&secret) && !bob_ids.contains(&board),
+        "bob got a document he may not read: {bob_ids:?}"
+    );
+
+    let found = search(&q, "alice@example.com").await?;
+    assert_eq!(ids(&found).first(), Some(&secret), "alice gets hers first");
+
+    // Revocation: bob's document becomes alice's only.
+    let found = search(&q2, "bob@example.com").await?;
+    assert_eq!(ids(&found).first(), Some(&bobs), "bob reads it before");
+    sqlx::query("UPDATE documents SET permissions = $2::jsonb WHERE id = $1")
+        .bind(&bobs)
+        .bind(serde_json::to_value(readable_by(
+            &["alice@example.com"],
+            &[],
+            false,
+        ))?)
+        .execute(pool)
+        .await?;
+    let scans = hnsw_scans(&forced).await?;
+    let found = search(&q2, "bob@example.com").await?;
+    assert!(hnsw_scans(&forced).await? > scans);
+    assert!(
+        !ids(&found).contains(&bobs),
+        "revoked document returned: {:?}",
+        ids(&found)
+    );
+    Ok(())
+}

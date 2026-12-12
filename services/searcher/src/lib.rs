@@ -1,3 +1,4 @@
+pub mod cache_key;
 pub mod capabilities_repository;
 pub mod handlers;
 pub mod models;

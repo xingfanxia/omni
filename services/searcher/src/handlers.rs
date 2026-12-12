@@ -1,3 +1,4 @@
+use crate::cache_key::ai_answer_cache_key;
 use crate::capabilities_repository::AgentCapabilitiesRepository;
 use crate::models::{
     AttributeValuesResponse, CapabilitiesSyncRequest, CapabilitiesSyncResponse,
@@ -35,12 +36,13 @@ use tracing::{debug, error, info};
 struct CachingStream<S> {
     inner: S,
     cache_buffer: Arc<Mutex<String>>,
-    cache_key: String,
+    /// `None`: forward only, cache nothing.
+    cache_key: Option<String>,
     redis_client: redis::Client,
 }
 
 impl<S> CachingStream<S> {
-    fn new(inner: S, cache_key: String, redis_client: redis::Client) -> Self {
+    fn new(inner: S, cache_key: Option<String>, redis_client: redis::Client) -> Self {
         Self {
             inner,
             cache_buffer: Arc::new(Mutex::new(String::new())),
@@ -80,7 +82,9 @@ where
             Poll::Ready(None) => {
                 // Stream ended, cache the complete response
                 let cache_buffer = Arc::clone(&self.cache_buffer);
-                let cache_key = self.cache_key.clone();
+                let Some(cache_key) = self.cache_key.clone() else {
+                    return Poll::Ready(None);
+                };
                 let redis_client = self.redis_client.clone();
 
                 tokio::spawn(async move {
@@ -242,12 +246,23 @@ pub async fn ai_answer(
         .await
         .map_err(|_| StatusCode::BAD_REQUEST)?;
 
-    // Generate cache key for AI answer
-    let cache_key = search_engine.generate_ai_cache_key(&request);
+    // The answer's context is a permission-filtered search, so its cache key holds the
+    // caller and their current groups (cache_key.rs).
+    let user_groups = match request.user_email() {
+        Some(email) => GroupRepository::new(state.db_pool.pool())
+            .find_groups_for_user(email)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        None => vec![],
+    };
+    let cache_key = ai_answer_cache_key(&request, &user_groups);
 
     // Try to get cached AI response first
-    if let Ok(mut conn) = state.redis_client.get_multiplexed_async_connection().await {
-        if let Ok(cached_answer) = conn.get::<_, String>(&cache_key).await {
+    if let (Some(cache_key), Ok(mut conn)) = (
+        cache_key.as_ref(),
+        state.redis_client.get_multiplexed_async_connection().await,
+    ) {
+        if let Ok(cached_answer) = conn.get::<_, String>(cache_key).await {
             info!("Cache hit for AI answer query: '{}'", request.query);
             let response = axum::response::Response::builder()
                 .status(StatusCode::OK)

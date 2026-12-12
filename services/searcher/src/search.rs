@@ -1,3 +1,4 @@
+use crate::cache_key::search_cache_key;
 use crate::models::{
     RecentSearchesResponse, SearchMode, SearchRequest, SearchResponse, SearchResult,
 };
@@ -19,8 +20,6 @@ use shared::{
 };
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{debug, error, info};
@@ -262,12 +261,16 @@ impl SearchEngine {
             request.person_filters = Some(parsed.person_filters);
         }
 
-        // Generate cache key based on request parameters
-        let cache_key = self.generate_cache_key(&request);
+        // The cache key holds the caller (admin, or the address and current groups the
+        // permission filter is built from) and every filter (cache_key.rs). `None`: no cache.
+        let cache_key = search_cache_key(&request, &user_groups);
 
         // Try to get from cache first
-        if let Ok(mut conn) = self.redis_client.get_multiplexed_async_connection().await {
-            if let Ok(cached_response) = conn.get::<_, String>(&cache_key).await {
+        if let (Some(cache_key), Ok(mut conn)) = (
+            cache_key.as_ref(),
+            self.redis_client.get_multiplexed_async_connection().await,
+        ) {
+            if let Ok(cached_response) = conn.get::<_, String>(cache_key).await {
                 if let Ok(response) = serde_json::from_str::<SearchResponse>(&cached_response) {
                     info!("Cache hit for request: {:?}", request);
                     return Ok(response);
@@ -472,10 +475,10 @@ impl SearchEngine {
 
         // Cache the response for 5 minutes, unless a bound cut its semantic part:
         // the same request may complete once the bound no longer bites.
-        if !response.semantic_cut {
+        if let (false, Some(cache_key)) = (response.semantic_cut, cache_key.as_ref()) {
             if let Ok(mut conn) = self.redis_client.get_multiplexed_async_connection().await {
                 if let Ok(response_json) = serde_json::to_string(&response) {
-                    let _: Result<(), _> = conn.set_ex(&cache_key, response_json, 300).await;
+                    let _: Result<(), _> = conn.set_ex(cache_key, response_json, 300).await;
                 }
             }
         }
@@ -1301,54 +1304,6 @@ impl SearchEngine {
             .collect()
     }
 
-    fn generate_cache_key(&self, request: &SearchRequest) -> String {
-        let mut hasher = DefaultHasher::new();
-        request.query.hash(&mut hasher);
-        request.search_mode().hash(&mut hasher);
-        request.limit().hash(&mut hasher);
-        request.offset().hash(&mut hasher);
-
-        if let Some(sources) = &request.source_types {
-            for source in sources {
-                source.hash(&mut hasher);
-            }
-        }
-
-        if let Some(content_types) = &request.content_types {
-            for ct in content_types {
-                ct.hash(&mut hasher);
-            }
-        }
-
-        request.include_facets().hash(&mut hasher);
-
-        if let Some(attribute_filters) = &request.attribute_filters {
-            let json = serde_json::to_string(attribute_filters).unwrap_or_default();
-            json.hash(&mut hasher);
-        }
-
-        if let Some(user_email) = &request.user_email {
-            user_email.hash(&mut hasher);
-        }
-
-        if let Some(date_filter) = &request.date_filter {
-            if let Some(after) = &date_filter.after {
-                after.unix_timestamp().hash(&mut hasher);
-            }
-            if let Some(before) = &date_filter.before {
-                before.unix_timestamp().hash(&mut hasher);
-            }
-        }
-
-        if let Some(person_filters) = &request.person_filters {
-            for person in person_filters {
-                person.hash(&mut hasher);
-            }
-        }
-
-        format!("search:{:x}", hasher.finish())
-    }
-
     /// Store search history for a user in Redis
     pub async fn store_search_history(&self, user_id: &str, query: &str) -> Result<()> {
         let trimmed_query = query.trim();
@@ -1481,14 +1436,6 @@ impl SearchEngine {
             combined_results.len()
         );
         Ok(combined_results)
-    }
-
-    /// Generate cache key for AI answers based on query and timezone-sensitive context.
-    pub fn generate_ai_cache_key(&self, request: &SearchRequest) -> String {
-        let mut hasher = DefaultHasher::new();
-        request.query.trim().to_lowercase().hash(&mut hasher);
-        request.user_configuration.hash(&mut hasher);
-        format!("ai_answer:{:x}", hasher.finish())
     }
 
     /// Build RAG prompt with context chunks and citation instructions

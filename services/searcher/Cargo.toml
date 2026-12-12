@@ -44,6 +44,7 @@ async-trait = { workspace = true }
 shared = { path = "../../shared" }
 dashmap = { workspace = true }
 fst = "0.4"
+sha2 = "0.10"
 
 [dev-dependencies]
 urlencoding = "2.1"

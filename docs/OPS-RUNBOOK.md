@@ -300,9 +300,33 @@ disposable end-to-end kit are in `~/omni/backups/search-fix/`.
     timed out.
   - Measurements, plans and recall: team-context-service
     `scratch/reports/omni-upgrade/SEARCH-PERMISSION.md`.
-- **Search response cache.** Responses are cached for 5 minutes per query
-  and caller address (not groups). A document whose permission was revoked
-  can still come back from the cache until then, in every mode.
+  - **Deploying it** (`~/omni/deploy-search-permission.sh`):
+    - Run it with `PREFLIGHT_ONLY=1` first.
+    - It then starts the new searcher as a temporary candidate beside the live
+      one (same environment, no network alias). The candidate must pass the
+      admin check and a permission check: the widest and the narrowest user,
+      every returned document verified against the stored permissions by
+      separate SQL. Then it migrates and swaps.
+    - It repeats the permission check on the live searcher and rolls the
+      searcher back itself if that fails.
+- **Response and AI-answer caches** (`services/searcher/src/cache_key.rs`).
+  - **Key.** The SHA-256 of a canonical JSON of who asks and everything that
+    changes the result. Who asks is `admin`, or the caller's address and
+    current groups, which are what the permission filter is built from.
+    Everything else is the parsed query, original query, mode, page, facets,
+    source and content types, person, attribute and date filters, and the
+    user's configuration.
+  - **Prefixes and lifetimes.** `search:v2:` (5 minutes) and `ai_answer:v2:`
+    (10 minutes). Branch `fix/semantic-search-permission` changed both keys.
+  - **Why.** The old keys hashed fields with no markers: an admin search with
+    a person filter `by:alice@x` hashed like alice's own search, and AI answers
+    were keyed by the question alone, so one caller's cached results or answer
+    could be served to another.
+  - **Staleness that remains.** A group change takes effect at once. A change
+    to a document's own permissions can still be served from a cache entry
+    until it expires. Suggested questions are cached 24 hours per address.
+  - **Never flush `search:*`.** `search:operators` (the operator registry)
+    shares that prefix.
 - **Postgres memory.**
   - Limits: 4 CPUs and 12 GiB, from `OMNI_POSTGRES_CPUS=4.0` and
     `OMNI_POSTGRES_MEMORY=12g` in `.env`.
