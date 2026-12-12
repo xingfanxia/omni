@@ -1,28 +1,36 @@
 # Omni Ops Runbook (cl-onyx production)
 
-_Last verified: 2026-12-11 (rebase onto upstream v0.1.31, custom images and the checkout `50935fd4`; the Google connector `0979ae2c`)._
+_Last verified: 2026-12-12 (search fix `7cc065ee`: searcher, indexer and the checkout; the Google connector `0979ae2c`; every other custom image `50935fd4`; Postgres `shared_buffers` 4GB)._
 
 ## Layout
 
-- Checkout: `~/omni/repo`. Since 2026-12-11 production runs branch
+- Checkout: `~/omni/repo`, detached at `7cc065ee` since 2026-12-12 08:18Z
+  (`origin/fix/semantic-search-halfvec`: `origin/feat/drive-owner-metadata`
+  plus the search fix, see "Semantic search" below). The release base is still
   `origin/rebase/upstream-20261212` (fork patches rebased onto upstream
-  v0.1.31, `ab290288`): every custom image is `:50935fd4` and the checkout is
-  detached at `50935fd4`. The previous release, images `:ba8c3daf` from
-  `44fd9e83` on `origin/rebase/upstream-20261108` (v0.1.28), stays for
-  rollback (`~/omni/rollback-20261212.sh`), as do the older
+  v0.1.31, `ab290288`, deployed 2026-12-11): every custom image is `:50935fd4`
+  except the searcher and indexer (`:7cc065ee`) and the Google connector
+  (`:0979ae2c`). Carry both branches' commits into the next rebase. The
+  previous release, images `:ba8c3daf` from `44fd9e83` on
+  `origin/rebase/upstream-20261108` (v0.1.28), stays for rollback
+  (`~/omni/rollback-20261212.sh`), as do the older
   `16cb24c4`/`0db16eb7`/`9b9bc74a` images (`origin/rebase/upstream-20260908`).
   Each rebase gets a new branch; never force-push the deployed one.
 - Exception since 2026-12-11 19:26Z: the Google connector runs
   `:0979ae2c` from `origin/feat/drive-owner-metadata` (one commit on
-  `1ee73678`; carry it into the next rebase). Drive documents carry
+  `1ee73678`). Drive documents carry
   `metadata.extra.google_drive.owners` (Drive owners' emails, empty in shared
   drives) and `.domain_shared`. Only that container was recreated
-  (`~/omni/deploy-drive-owners.sh final`; `rollback` re-pins `:50935fd4`); the
-  checkout stays at `50935fd4`. Existing documents get the keys only when
-  re-emitted: a full sync of the Drive source with `GOOGLE_MAX_AGE_DAYS`
-  lowered for that one run (`deploy-drive-owners.sh window`, then `final`)
-  limits the re-emit to recently modified files. Every re-emitted document is
-  re-embedded today, so a plain full sync re-embeds the whole source.
+  (`~/omni/deploy-drive-owners.sh final`). That script asserts that at least 12
+  images are pinned at `:50935fd4`, which is no longer true since the search
+  fix, so update its checks before using any of its modes again. Existing
+  documents get the keys only when re-emitted: a full sync of the Drive source
+  with `GOOGLE_MAX_AGE_DAYS` lowered for that one run
+  (`deploy-drive-owners.sh window`, then `final`) limits the re-emit to
+  recently modified files. Until the search fix every re-emitted document was
+  re-embedded (the model lookup read NULL); since then only documents without
+  an embedding of the current model are, so a full sync no longer re-embeds
+  unchanged text.
 - Compose: run from `~/omni/repo/docker/` with `--env-file ../.env` (root `.env` is untracked; holds secrets + `OMNI_VERSION` + `ENABLED_CONNECTORS` profiles)
 - `docker/docker-compose.override.yml` (untracked) pins locally-built custom images.
   The root `.env`, override, and their backups are runtime state and stay
@@ -191,6 +199,103 @@ tasks older than seven days. The fork's empty-document filter now sits in
 Since upstream #496, search fails closed without a user identity: anonymous
 `/api/v1/search` returns 401, and API-key searches carry the key owner's
 identity, or admin access for admin-scope keys.
+
+## Semantic search (search fix, 2026-12-12)
+
+Deployed 2026-12-12 08:17-08:19Z with `~/omni/deploy-search-fix.sh` (log
+`~/omni/deploy-search-fix.log`; 73 s from app stop to a healthy public
+`/api/v1/health`, Postgres down 2.3 s). Rollback:
+`~/omni/rollback-search-fix.sh code` (searcher and indexer back to
+`:50935fd4`, no Postgres restart) or `all` (also the 1GB compose, with a
+Postgres recreate). Neither touches data. Evidence, the read-only checks
+(`reembed-since.sql`, `reembed-ratio.sql`, `search_check.py`) and the
+disposable end-to-end kit are in `~/omni/backups/search-fix/`.
+
+- **Model.** The web app stores each embedding provider's whole config
+  encrypted, so SQL's `config->>'model'` is NULL. From 2026-11-08 to this fix
+  that made semantic search match nothing and made the indexer re-embed every
+  re-emitted document. Now the searcher compares with the model name the AI
+  service returns with the query vector, and the indexer decrypts the config
+  (it needs `ENCRYPTION_KEY`/`ENCRYPTION_SALT`; the searcher holds neither).
+  Do not bring back a SQL lookup of `config->>'model'`. If the indexer cannot
+  decrypt, it logs "Could not read the current embedding model" once per batch
+  and re-embeds as before rather than failing the batch.
+- **Index.** All embeddings are `text-embedding-3-small`, 1536 dimensions.
+  - Definition: `idx_embeddings_halfvec_1536`, HNSW on
+    `(embedding::halfvec(1536)) halfvec_cosine_ops`, `m=16`,
+    `ef_construction=64`, partial on `dimensions = 1536`.
+  - How it was built: by hand on 2026-12-12 between 07:06 and 07:25Z, with
+    `CREATE INDEX CONCURRENTLY` (`~/omni/index-halfvec-20261212.sql`:
+    `maintenance_work_mem` 7GB, no parallel workers, 5.4 GB on disk).
+  - It is in no migration. `pg_dump` keeps it, but a database rebuilt from
+    migrations lacks it: semantic search then scans `embeddings` and the
+    statement timeout cuts it off.
+  - The searcher orders by `(e.embedding::halfvec(N)) <=> $1::halfvec(N)`
+    with `e.dimensions = N` written as a literal, which is the index's
+    expression and predicate.
+- **Per-statement settings.** The semantic statement runs in its own
+  transaction with `SET LOCAL` (via `set_config`):
+  - `statement_timeout` = `SEMANTIC_SEARCH_TIMEOUT_MS` + 500 ms (1.5 s in
+    production);
+  - `hnsw.ef_search` = 2 x LIMIT, kept between 100 and 1000;
+  - `hnsw.iterative_scan = relaxed_order`, because source, permission and
+    deletion filters apply after the index scan;
+  - `plan_cache_mode = force_custom_plan`, because a generic plan cannot see
+    the LIMIT and sorts all of `embeddings`.
+- **Permission-filtered searches do not use the index (open).** These are web
+  UI and in-app sessions, and public-scope API keys; admin-scope keys do use
+  it. pg_search prices `@@@` outside its own scan at
+  `paradedb.per_tuple_cost` = 1e8 per tuple, so the planner starts from the
+  BM25 permission scan on `documents` and sorts every embedding the user may
+  read.
+  - Users who can read little get exact results in about 0.2 s.
+  - A user who can read about 21k documents exceeds the 1.5 s statement
+    timeout. Hybrid search then returns full-text results only, ai-answer uses
+    full-text context, and semantic-only mode returns HTTP 500.
+- **Postgres memory.**
+  - Limits: 4 CPUs and 12 GiB, from `OMNI_POSTGRES_CPUS=4.0` and
+    `OMNI_POSTGRES_MEMORY=12g` in `.env`.
+  - `shared_buffers=4GB` is in the compose `command:`. It is anonymous shared
+    memory (`shared_memory_type=mmap`), so `shm_size`/`/dev/shm` (2 GiB, used
+    only for parallel query) does not limit it.
+  - Page cache counts against the same 12 GiB. Size a future
+    `maintenance_work_mem` with the 4 GB of buffers in mind.
+
+### After any Postgres restart: warm the HNSW index
+
+A restart empties `shared_buffers`. A recreated container's page cache does
+not hold the 5.4 GB index either. One HNSW search reads hundreds of random
+index pages, and cold that takes longer than the 1.5 s statement timeout. So
+until the index is cached, semantic-only searches fail with HTTP 500 and
+hybrid searches lose their semantic half. On 2026-12-12 the deploy's
+post-check failed this way four times in a row. Reading the index files once
+(27 s) fixed it.
+
+Look the file path up each time: a REINDEX, `VACUUM FULL` or rebuild changes
+the filenode. Big indexes are split into 1 GB segment files `<path>.1`,
+`<path>.2`, and so on.
+
+```bash
+f=$(docker exec omni-postgres psql -XAt -U omni -d omni \
+  -c "SELECT pg_relation_filepath('idx_embeddings_halfvec_1536')")
+test -n "$f"
+docker exec omni-postgres sh -c \
+  "cd \"\$PGDATA\" && for p in $f $f.[0-9]*; do [ -f \"\$p\" ] && cat \"\$p\"; done > /dev/null"
+```
+
+This only loads the OS page cache, so heavy activity can evict the pages
+again. `pg_prewarm` (1.2) is available in the image but not installed; it
+would load `shared_buffers` instead, but installing it is a schema change
+(`CREATE EXTENSION`).
+
+To check semantic search from the host: `docker exec -i omni-ai python - http://searcher:<searcher PORT> <
+~/omni/backups/search-fix/search_check.py`. It prints counts and timings only, and exits 1 if a semantic query
+returns nothing.
+
+To check that unchanged documents are no longer re-embedded after a sync
+cycle: `docker exec -i omni-postgres psql -X -U omni -d omni -v
+since=<deploy time> < ~/omni/backups/search-fix/reembed-since.sql`. Expect
+`unchanged_text_requeued` near 0.
 
 ## Fork maintenance rules (learned the hard way)
 
